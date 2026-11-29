@@ -19,4 +19,4 @@ package gates. Trivy 0.70.0 is required for the packager's CycloneDX SBOM.
 ## Releases
 
 Release tags are annotated and signed (`git tag -s`). Agents do not tag.
-Image builds use mecmcp `reusable-release-image.yml` pinned at v0.28.1.
+Image builds use mecmcp `reusable-release-image.yml` pinned at v0.36.0.

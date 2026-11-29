@@ -58,16 +58,16 @@ tracing = "0.1"
 tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 
 # mecmcp is consumed at an exact pinned version. Do not relax the tag.
-mecmcp-audit = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-auth = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-changeset = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-http = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-openapi = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-redact = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-runtime = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-secret = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-server = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
-mecmcp-transport = { version = "0.28.1", git = "https://github.com/mechubsec/mecmcp", tag = "v0.28.1" }
+mecmcp-audit = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-auth = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-changeset = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-http = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-openapi = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-redact = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-runtime = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-secret = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-server = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
+mecmcp-transport = { version = "0.36.0", git = "https://github.com/mechubsec/mecmcp", tag = "v0.36.0" }
 
 [profile.release]
 lto = "thin"

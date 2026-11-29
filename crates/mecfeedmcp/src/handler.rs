@@ -806,6 +806,10 @@ mod tests {
     fn ctx(name: &str, actor_type: ActorType) -> CallerCtx<NoGrant> {
         CallerCtx {
             token_name: name.into(),
+            token_created_at: None,
+            token_expires_at: None,
+            oauth: None,
+            verified_proposer: None,
             devices: ScopeSet::Wildcard,
             tools: ScopeSet::Allowlist(KNOWN_TOOLS.iter().map(|t| (*t).to_string()).collect()),
             grant: None,

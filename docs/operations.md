@@ -4,7 +4,7 @@
 > and can read MISP. `mecfeed-serve` serves verified snapshots with client
 > authentication; abuse limits and the security review are not done. Do not deploy it.
 
-The shared `mecmcp` crates are pinned — to `v0.28.1`.
+The shared `mecmcp` crates are pinned — to `v0.36.0`.
 
 ## Layout
 
