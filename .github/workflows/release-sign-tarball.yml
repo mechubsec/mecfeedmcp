@@ -249,6 +249,6 @@ jobs:
     # (docs/RELEASE-WORKFLOWS.md allows pinning by tag, but this job holds
     # contents: write and id-token: write, so it gets the same commit-SHA
     # pin this repo's other third-party actions use).
-    uses: mechubsec/mecmcp/.github/workflows/reusable-sign-release-tarball.yml@2f10880a37703b4a3f759beb4992413c86c7ac18 # v0.34.0
+    uses: mechubsec/mecmcp/.github/workflows/reusable-sign-release-tarball.yml@4d10ee815a2a3b8295c24c37966c9c608046d5b6 # v0.38.4
     with:
       tag: ${{ needs.resolve-tag.outputs.tag }}
