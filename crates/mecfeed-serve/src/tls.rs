@@ -172,6 +172,8 @@ mod tests {
         let (cert_path, key_path) = (dir.path().join("tls.crt"), dir.path().join("tls.key"));
         std::fs::write(&cert_path, cert.pem()).expect("cert");
         std::fs::write(&key_path, key.serialize_pem()).expect("key");
+        #[allow(deprecated)]
+        // rustls 0.23.48 deprecates the ring provider; see issue #60 (switch to aws-lc-rs).
         let provider = || Arc::new(rustls::crypto::ring::default_provider());
         server_config(&cert_path, &key_path, None, provider()).expect("no client CA");
         let missing = dir.path().join("missing.pem");
