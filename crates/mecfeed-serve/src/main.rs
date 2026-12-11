@@ -199,6 +199,8 @@ async fn main() -> Result<()> {
         .init();
 
     let args = Args::parse();
+    #[allow(deprecated)]
+    // rustls 0.23.48 deprecates the ring provider; see issue #60 (switch to aws-lc-rs).
     let provider = rustls::crypto::ring::default_provider();
     if args.generate_basic_password {
         let (password, digest) = generate_basic_password(provider.secure_random)?;
@@ -803,6 +805,8 @@ mod tests {
 
     #[test]
     fn generated_password_matches_its_hash() {
+        #[allow(deprecated)]
+        // rustls 0.23.48 deprecates the ring provider; see issue #60 (switch to aws-lc-rs).
         let random = rustls::crypto::ring::default_provider().secure_random;
         let (password, digest) = super::generate_basic_password(random).expect("password");
         assert_eq!(password.len(), 43);
@@ -1624,6 +1628,8 @@ mod tests {
         std::fs::write(&cert_path, cert_pem).expect("cert");
         std::fs::write(&key_path, key_pem).expect("key");
         std::fs::write(&ca_path, pki.ca.pem()).expect("ca");
+        #[allow(deprecated)]
+        // rustls 0.23.48 deprecates the ring provider; see issue #60 (switch to aws-lc-rs).
         let config = crate::tls::server_config(
             &cert_path,
             &key_path,
@@ -1661,6 +1667,8 @@ mod tests {
     ) -> std::io::Result<String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(pki.ca.der().clone()).expect("root");
+        #[allow(deprecated)]
+        // rustls 0.23.48 deprecates the ring provider; see issue #60 (switch to aws-lc-rs).
         let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
