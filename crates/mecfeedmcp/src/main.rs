@@ -619,6 +619,8 @@ async fn main() -> Result<()> {
         anyhow::bail!("SSDF evidence flags are not wired yet; omit them");
     }
 
+    #[allow(deprecated)]
+    // rustls 0.23.48 deprecates the ring provider; see issue #60 (switch to aws-lc-rs).
     let provider = rustls::crypto::ring::default_provider();
     provider
         .clone()
