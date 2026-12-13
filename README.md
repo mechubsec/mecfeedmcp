@@ -60,6 +60,22 @@ Only what is strictly necessary lives elsewhere:
 | [`rustpanosmcp`](https://github.com/mechubsec/rustpanosmcp), [`rustjunosmcp`](https://github.com/mechubsec/rustjunosmcp), [`rustfortimcp`](https://github.com/mechubsec/rustfortimcp), [`rustopnsmcp`](https://github.com/mechubsec/rustopnsmcp) | A **read-only feed-status tool** (subscribed? which version did the firewall last pull? entry count?) and docs for the one-time subscription. No new write power. |
 | mechub console (planned) | Operator UI: feed history, what was blocked and why, expiring entries, lagging firewalls — and proposing, approving and applying feed changes **through mecfeedmcp's own change-set flow** (lab-mode or two-person approval as the server enforces). It never bypasses the server's approval. |
 
+## Install with your agent
+
+> Not usable yet: there is no release, and the guide below stops when it finds
+> none. This is here so it ships with the first usable release.
+
+Paste this into Claude Code, Codex, Hermes or another coding agent. It follows
+[guides/agent-install.md](guides/agent-install.md) from the latest release tag,
+verifies the release, and asks before it runs anything:
+
+```text
+Install mecfeedmcp from https://github.com/mechubsec/mecfeedmcp by following guides/agent-install.md in its latest release tag. Verify the release before installing, ask me where to run it, which feed sources and firewalls it can reach and what access it gets, and show me every command before you run it.
+```
+
+The agent never needs a secret in chat: you write the feed config, the MISP
+API-key file, the TLS key and the token files yourself.
+
 ## Status
 
 **Under construction — not usable.** P0 (workspace, CI, and release pipeline, [#1](https://github.com/mechubsec/mecfeedmcp/issues/1)) is on `main`. `mecfeedmcp-core` admits indicators, versions snapshots, and renders feed documents ([#2](https://github.com/mechubsec/mecfeedmcp/issues/2)). The MCP server plans, approves, and publishes a snapshot, and can list and search MISP indicators ([#3](https://github.com/mechubsec/mecfeedmcp/issues/3)). The approver reads `get_feed_change` before approving, and each plan, approval, waiver, publish, and rollback writes an audit event. `mecfeed-serve` serves verified snapshots; auth, abuse limits, and the security review are not done, so do not deploy it. Scope history: [mecmcp#424](https://github.com/mechubsec/mecmcp/issues/424). Work is tracked in this repo's issues.
