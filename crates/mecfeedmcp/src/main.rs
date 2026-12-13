@@ -619,13 +619,11 @@ async fn main() -> Result<()> {
         anyhow::bail!("SSDF evidence flags are not wired yet; omit them");
     }
 
-    #[allow(deprecated)]
-    // rustls 0.23.48 deprecates the ring provider; see issue #60 (switch to aws-lc-rs).
-    let provider = rustls::crypto::ring::default_provider();
+    let provider = rustls::crypto::aws_lc_rs::default_provider();
     provider
         .clone()
         .install_default()
-        .map_err(|_| anyhow::anyhow!("failed to install the rustls ring crypto provider"))?;
+        .map_err(|_| anyhow::anyhow!("failed to install the rustls aws-lc-rs crypto provider"))?;
 
     let shutdown = CancellationToken::new();
     install_shutdown_signals(shutdown.clone())?;

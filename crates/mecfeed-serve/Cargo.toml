@@ -31,7 +31,7 @@ tracing-subscriber.workspace = true
 
 [dev-dependencies]
 ed25519-dalek.workspace = true
-rcgen = "0.14.10"
+rcgen = { version = "0.14.10", default-features = false, features = ["crypto", "aws_lc_rs", "pem"] }
 tempfile = "3.27.0"
 tower = { version = "0.5.3", features = ["util"] }
 
