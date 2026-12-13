@@ -2,6 +2,7 @@
 
 ## 0.1.0 — unreleased
 
+- The rustls crypto provider is aws-lc-rs (installed explicitly at startup), not ring: TLS now offers the X25519MLKEM768 hybrid post-quantum key exchange by default, and `ring` is out of the dependency graph.
 - Workspace scaffold: `mecfeedmcp-core`, `mecfeedmcp`, `mecfeed-serve`.
 - CI, cargo-deny, cargo-audit, gitleaks, CodeQL, packaging conformance.
 - Distroless images and the mecmcp v0.28.1 release pipeline.
