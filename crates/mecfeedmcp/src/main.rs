@@ -692,10 +692,20 @@ async fn main() -> Result<()> {
                 .parse()
                 .with_context(|| format!("parsing {}:{}", args.host, args.port))?;
             let tls = match (&args.tls_cert, &args.tls_key) {
-                (Some(cert), Some(key)) => Some(
-                    mecmcp_transport::load_tls(cert, key, Arc::new(provider))
-                        .context("loading listener TLS")?,
-                ),
+                (Some(cert), Some(key)) => {
+                    let (tls, reloader) =
+                        mecmcp_transport::load_tls_reloadable(cert, key, None, Arc::new(provider))
+                            .context("loading listener TLS")?;
+                    // Its own SIGHUP listener, so it runs whatever else is configured to reload.
+                    mecmcp_runtime::signals::install_hup_handler(move || match reloader.reload() {
+                        Ok(()) => tracing::info!("listener TLS certificate reloaded"),
+                        Err(error) => {
+                            tracing::error!(%error, "listener TLS certificate reload failed; keeping the previous one");
+                        }
+                    })
+                    .context("installing the listener TLS reload handler")?;
+                    Some(tls)
+                }
                 _ => None,
             };
             let limits = mecmcp_transport::LimitsConfig {

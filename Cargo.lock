@@ -1449,6 +1449,7 @@ dependencies = [
  "mecmcp-server",
  "mecmcp-transport",
  "rand",
+ "rcgen",
  "rmcp",
  "rustix",
  "rustls",
