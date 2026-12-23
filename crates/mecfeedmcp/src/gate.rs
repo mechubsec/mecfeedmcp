@@ -39,6 +39,9 @@ pub enum GateError {
     /// No second principal has approved this digest.
     #[error("feed change is not approved")]
     NotApproved,
+    /// The change is already approved, published, cancelled or expired.
+    #[error("feed change is not awaiting approval; an approved change can be applied")]
+    NotAwaitingApproval,
     /// The approving principal is the one that planned the change.
     #[error("feed change owner cannot approve it")]
     SamePrincipal,
@@ -52,7 +55,7 @@ pub enum GateError {
     #[error("feed change does not match the current feed")]
     Conflict,
     /// The caller is not the principal that planned the change.
-    #[error("only the change-set owner can publish or waive it")]
+    #[error("only the change-set owner can publish it")]
     NotOwner,
     /// The snapshot was not stored.
     #[error("snapshot was not stored")]
@@ -73,6 +76,8 @@ pub struct PlanReceipt {
     pub snapshot_digest: String,
     /// Version number the plan would publish.
     pub version: u64,
+    /// How approval was waived, when lab mode waived it.
+    pub approval_waiver: Option<String>,
 }
 
 /// A published snapshot.
@@ -127,7 +132,6 @@ pub struct FeedPublisher {
     coordinator: ChangesetCoordinator,
     inner: Arc<Mutex<Inner>>,
     device: String,
-    lab_mode: bool,
     policy_signature: String,
 }
 
@@ -209,15 +213,8 @@ impl FeedPublisher {
                 signing_key,
             })),
             device: device.to_string(),
-            lab_mode,
             policy_signature: mutation_policy_signature(POLICY_ID),
         })
-    }
-
-    /// Whether lab mode records a waiver instead of a second principal.
-    #[must_use]
-    pub fn lab_mode(&self) -> bool {
-        self.lab_mode
     }
 
     /// Tenant name this publisher records on each change set.
@@ -315,33 +312,6 @@ impl FeedPublisher {
                 change_set_id.to_string(),
                 self.device.clone(),
                 &identity,
-                digest.to_string(),
-            )
-            .await
-            .map_err(map_coordinator)?;
-        Ok(())
-    }
-
-    /// Record a lab-mode waiver. Refused when lab mode is off.
-    ///
-    /// # Errors
-    ///
-    /// Returns an error when lab mode is off or the digest does not match.
-    pub async fn waive(
-        &self,
-        owner: &str,
-        change_set_id: &str,
-        digest: &str,
-    ) -> Result<(), GateError> {
-        check_principal(owner)?;
-        if !self.lab_mode {
-            return Err(GateError::NotApproved);
-        }
-        self.coordinator
-            .waive_approval(
-                change_set_id.to_string(),
-                self.device.clone(),
-                owner.to_string(),
                 digest.to_string(),
             )
             .await
@@ -547,11 +517,23 @@ impl FeedPublisher {
             )
             .await
             .map_err(map_coordinator)?;
+        // Lab mode approves on creation; otherwise this leaves the set Planned.
+        let output = self
+            .coordinator
+            .waive_if_lab_mode(
+                output.change_set_id,
+                self.device.clone(),
+                owner.to_string(),
+                output.digest,
+            )
+            .await
+            .map_err(map_coordinator)?;
         Ok(PlanReceipt {
             change_set_id: output.change_set_id,
             digest: output.digest,
             snapshot_digest: planned.digest().to_string(),
             version: planned.number(),
+            approval_waiver: output.approval_waiver,
         })
     }
 
@@ -803,6 +785,9 @@ fn map_coordinator(error: CoordinatorError) -> GateError {
     }
     if message.contains("requires approval") || message.contains("waiver requires lab mode") {
         return GateError::NotApproved;
+    }
+    if message.contains("not awaiting approval") {
+        return GateError::NotAwaitingApproval;
     }
     if error.field() == "expected_digest" || message.contains("digest") {
         return GateError::Digest;
@@ -1090,17 +1075,24 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn lab_waiver_then_apply_publishes() {
+    async fn lab_mode_plan_is_approved_and_publishes_without_approve() {
         let fix = fixture();
         let publisher = open(&fix, true);
-        let plan = publisher
-            .plan("alice", one("1.0.0.1"), NOW)
+        let plan = planned(&publisher).await;
+        let record = publisher
+            .coordinator
+            .change_set(&plan.change_set_id, &publisher.device)
             .await
-            .expect("plan");
-        publisher
-            .waive("alice", &plan.change_set_id, &plan.digest)
+            .expect("record");
+        assert_eq!(record.state, mecmcp_changeset::ChangeSetState::Approved);
+        assert_eq!(record.approver, None);
+        let waiver = record.approval.and_then(|a| a.waived).expect("waiver");
+        assert_eq!(waiver.kind, mecmcp_changeset::WaiverKind::LabMode);
+        let err = publisher
+            .approve("bob", true, &plan.change_set_id, &plan.digest)
             .await
-            .expect("waive");
+            .expect_err("already approved");
+        assert_eq!(err, GateError::NotAwaitingApproval);
         let published = publisher
             .apply("alice", &attr(), &plan.change_set_id, &plan.digest, NOW)
             .await
@@ -1118,10 +1110,6 @@ mod tests {
                 .plan("alice", one("1.0.0.1"), NOW)
                 .await
                 .expect("plan");
-            publisher
-                .waive("alice", &plan.change_set_id, &plan.digest)
-                .await
-                .expect("waive");
             publisher
                 .apply("alice", &attr(), &plan.change_set_id, &plan.digest, NOW)
                 .await
@@ -1176,10 +1164,6 @@ mod tests {
                 .await
                 .expect("plan");
             publisher
-                .waive("alice", &plan.change_set_id, &plan.digest)
-                .await
-                .expect("waive");
-            publisher
                 .apply("alice", &attr(), &plan.change_set_id, &plan.digest, NOW)
                 .await
                 .expect("apply");
@@ -1217,10 +1201,6 @@ mod tests {
             .await
             .expect("plan 1");
         publisher
-            .waive("alice", &first.change_set_id, &first.digest)
-            .await
-            .expect("waive 1");
-        publisher
             .apply("alice", &attr(), &first.change_set_id, &first.digest, NOW)
             .await
             .expect("apply 1");
@@ -1229,10 +1209,6 @@ mod tests {
             .await
             .expect("plan 2");
         publisher
-            .waive("alice", &second.change_set_id, &second.digest)
-            .await
-            .expect("waive 2");
-        publisher
             .apply("alice", &attr(), &second.change_set_id, &second.digest, NOW)
             .await
             .expect("apply 2");
@@ -1240,10 +1216,6 @@ mod tests {
             .stage_rollback("alice", 1, 2, NOW)
             .await
             .expect("rollback");
-        publisher
-            .waive("alice", &rollback.change_set_id, &rollback.digest)
-            .await
-            .expect("waive rollback");
         let published = publisher
             .apply(
                 "alice",
@@ -1294,33 +1266,22 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn waive_with_lab_mode_off_is_refused() {
+    async fn plan_with_lab_mode_off_stays_planned_and_apply_is_refused() {
         let fix = fixture();
         let publisher = open(&fix, false);
         let plan = planned(&publisher).await;
-        let err = publisher
-            .waive("alice", &plan.change_set_id, &plan.digest)
+        let record = publisher
+            .coordinator
+            .change_set(&plan.change_set_id, &publisher.device)
             .await
-            .expect_err("waive");
-        assert_eq!(err, GateError::NotApproved);
+            .expect("record");
+        assert_eq!(record.state, mecmcp_changeset::ChangeSetState::Planned);
+        assert!(record.approval.is_none());
         let err = publisher
             .apply("alice", &attr(), &plan.change_set_id, &plan.digest, NOW)
             .await
             .expect_err("apply");
         assert_eq!(err, GateError::NotApproved);
-        assert!(publisher.latest().expect("lock").is_none());
-    }
-
-    #[tokio::test]
-    async fn waive_by_a_non_owner_is_refused() {
-        let fix = fixture();
-        let publisher = open(&fix, true);
-        let plan = planned(&publisher).await;
-        let err = publisher
-            .waive("mallory", &plan.change_set_id, &plan.digest)
-            .await
-            .expect_err("waive");
-        assert_eq!(err, GateError::NotOwner);
         assert!(publisher.latest().expect("lock").is_none());
     }
 

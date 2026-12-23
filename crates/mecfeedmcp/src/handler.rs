@@ -23,7 +23,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::json;
 use tokio_util::sync::CancellationToken;
 
-use crate::gate::{self, FeedPublisher, FeedView};
+use crate::gate::{self, FeedPublisher, FeedView, PlanReceipt};
 use crate::misp::{MappedIndicator, MispError, MispPage, MispQuery, MispSource};
 
 /// Unwrap an authorization result, or audit a denial and return it.
@@ -143,6 +143,18 @@ impl FeedHandler {
             action,
             vec![self.publisher.device().to_string()],
         )
+    }
+
+    /// Audit the approval a lab-mode plan waived, as its own `waive` event.
+    fn audit_waiver(&self, attribution: &Attribution, tool: &'static str, receipt: &PlanReceipt) {
+        let Some(waiver) = &receipt.approval_waiver else {
+            return;
+        };
+        let mut audit = self.scope(attribution, tool, "waive");
+        audit.meta("change_set_id", receipt.change_set_id.clone());
+        audit.meta("digest", receipt.digest.clone());
+        audit.meta("approval_waiver", waiver.clone());
+        audit.succeed();
     }
 
     #[allow(clippy::result_large_err)]
@@ -475,6 +487,7 @@ impl FeedHandler {
         audit.meta("digest", receipt.digest.clone());
         audit.meta("version", receipt.version);
         audit.succeed();
+        self.audit_waiver(&attribution, "plan_feed_change", &receipt);
         success(&json!({
             "change_set_id": receipt.change_set_id,
             "digest": receipt.digest,
@@ -485,11 +498,11 @@ impl FeedHandler {
 
     /// Record approval of one stored digest.
     ///
-    /// Outside lab mode the caller must be a different human principal.
-    /// In lab mode the owner records a waiver.
+    /// The caller must be a different human principal. In lab mode a plan is
+    /// already approved, so this is refused.
     #[tool(
         name = "approve_feed_change",
-        description = "Approve one stored feed digest. Read get_feed_change for the change set first: approve only rows you have read. Production requires a different human principal. Lab mode records a waiver by the owner"
+        description = "Approve one stored feed digest. Read get_feed_change for the change set first: approve only rows you have read. Requires a different human principal. In lab mode a planned change is already approved and this is refused"
     )]
     async fn approve_feed_change(
         &self,
@@ -497,36 +510,26 @@ impl FeedHandler {
         extensions: Extensions,
         _cancellation: CancellationToken,
     ) -> Result<CallToolResult, rmcp::ErrorData> {
-        let waive = self.publisher.lab_mode();
         let attribution = Self::attribution(
             Self::caller(&extensions).as_ref(),
             Some(&input.change_set_id),
         );
-        let mut audit = self.scope(
-            &attribution,
-            "approve_feed_change",
-            if waive { "waive" } else { "approve" },
-        );
+        let mut audit = self.scope(&attribution, "approve_feed_change", "approve");
         audit.meta("change_set_id", input.change_set_id.clone());
         audit.meta("digest", input.digest.clone());
         let caller = admit!(
             audit,
             self.require_writer(&extensions, "approve_feed_change")
         );
-        let result = if waive {
-            self.publisher
-                .waive(&caller.token_name, &input.change_set_id, &input.digest)
-                .await
-        } else {
-            self.publisher
-                .approve(
-                    &caller.token_name,
-                    caller.actor_type == ActorType::Human,
-                    &input.change_set_id,
-                    &input.digest,
-                )
-                .await
-        };
+        let result = self
+            .publisher
+            .approve(
+                &caller.token_name,
+                caller.actor_type == ActorType::Human,
+                &input.change_set_id,
+                &input.digest,
+            )
+            .await;
         gated!(audit, result);
         audit.succeed();
         success(&json!({ "approved": true }))
@@ -598,6 +601,7 @@ impl FeedHandler {
         audit.meta("change_set_id", receipt.change_set_id.clone());
         audit.meta("digest", receipt.digest.clone());
         audit.succeed();
+        self.audit_waiver(&attribution, "rollback_feed", &receipt);
         success(&json!({
             "change_set_id": receipt.change_set_id,
             "digest": receipt.digest,
@@ -618,7 +622,7 @@ impl ServerHandler for FeedHandler {
                  plan_feed_change admits a proposal and stores a digest. \
                  get_feed_change shows the approver the planned rows and the diff against the current snapshot; \
                  the approver reads it before approve_feed_change. \
-                 approve_feed_change records a different human principal, or a lab-mode waiver by the owner. \
+                 approve_feed_change records a different human principal; in lab mode a planned change is already approved. \
                  apply_feed_change publishes that exact digest. \
                  rollback_feed plans a republish of an earlier snapshot; apply publishes it. \
                  get_feed and get_feed_history read published snapshots. \
@@ -776,6 +780,10 @@ mod tests {
     }
 
     fn fixture() -> Fixture {
+        fixture_with(false)
+    }
+
+    fn fixture_with(lab_mode: bool) -> Fixture {
         let dir = tempfile::tempdir().expect("tempdir");
         let policy = Policy::try_new(
             Vec::new(),
@@ -790,7 +798,7 @@ mod tests {
                 &dir.path().join("changeset-state.json"),
                 policy,
                 "lab",
-                false,
+                lab_mode,
                 Duration::from_secs(900),
                 mecmcp_audit::signing::generate_keypair().0,
             )
@@ -856,10 +864,18 @@ mod tests {
     }
 
     async fn plan_as(f: &Fixture, caller: CallerCtx<NoGrant>) -> (String, String) {
+        plan_input_as(f, caller, plan_input()).await
+    }
+
+    async fn plan_input_as(
+        f: &Fixture,
+        caller: CallerCtx<NoGrant>,
+        input: PlanFeedChangeInput,
+    ) -> (String, String) {
         let result = f
             .handler
             .plan_feed_change(
-                Parameters(plan_input()),
+                Parameters(input),
                 extensions(Some(caller)),
                 CancellationToken::new(),
             )
@@ -874,6 +890,70 @@ mod tests {
             rest[..end].to_string()
         };
         (field("change_set_id\\\": \\\""), field("digest\\\": \\\""))
+    }
+
+    /// Every waiver leaves its own audit event; a plan that waived nothing does not.
+    #[test]
+    fn lab_mode_plans_and_rollbacks_audit_the_waiver() {
+        let capture = |lab_mode| {
+            mecmcp_audit::testutil::run_with_capture(|| {
+                let runtime = tokio::runtime::Builder::new_current_thread()
+                    .build()
+                    .expect("runtime");
+                runtime.block_on(async {
+                    let f = fixture_with(lab_mode);
+                    let alice = || extensions(Some(ctx("alice", ActorType::Human)));
+                    if !lab_mode {
+                        plan_as(&f, ctx("alice", ActorType::Human)).await;
+                        return;
+                    }
+                    for value in ["1.0.0.1", "1.0.0.2"] {
+                        let mut input = plan_input();
+                        input.entries[0].value = value.to_string();
+                        let (change_set_id, digest) =
+                            plan_input_as(&f, ctx("alice", ActorType::Human), input).await;
+                        let applied = f
+                            .handler
+                            .apply_feed_change(
+                                Parameters(ChangeSetDigestInput {
+                                    change_set_id,
+                                    digest,
+                                }),
+                                alice(),
+                                CancellationToken::new(),
+                            )
+                            .await
+                            .expect("call");
+                        assert!(!is_error(&applied), "{applied:?}");
+                    }
+                    let rolled_back = f
+                        .handler
+                        .rollback_feed(
+                            Parameters(RollbackFeedInput {
+                                target: 1,
+                                expected_latest: 2,
+                            }),
+                            alice(),
+                            CancellationToken::new(),
+                        )
+                        .await
+                        .expect("call");
+                    assert!(!is_error(&rolled_back), "{rolled_back:?}");
+                });
+            })
+        };
+        let waivers = |log: &str, tool: &str| {
+            log.lines()
+                .filter(|line| line.contains("waive") && line.contains("lab-mode"))
+                .filter(|line| line.contains(tool))
+                .count()
+        };
+        let lab = capture(true);
+        assert_eq!(waivers(&lab, "plan_feed_change"), 2, "{lab}");
+        assert_eq!(waivers(&lab, "rollback_feed"), 1, "{lab}");
+        let two_person = capture(false);
+        assert!(two_person.contains("plan_feed_change"), "{two_person}");
+        assert!(!two_person.contains("waive"), "{two_person}");
     }
 
     #[tokio::test]
