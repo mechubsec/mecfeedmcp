@@ -6,7 +6,7 @@ use mecfeedmcp::{
     install_early_sighup_handler, serve_http,
 };
 use mecmcp_auth::{NoGrant, TokenStoreFile};
-use mecmcp_runtime::cli::{Cli, Command, ParsedCli, Transport};
+use mecmcp_runtime::cli::{Cli, Command, LabModeArgs, ParsedCli, Transport};
 use mecmcp_secret::naming::ServerNaming;
 use mecmcp_secret::validate::{CredentialFileRole, CredentialFileSpec, validate_credential_files};
 use rmcp::ServiceExt as _;
@@ -25,9 +25,9 @@ struct ServerCli {
     #[command(flatten)]
     shared: Cli,
 
-    /// Run without two-person control; change sets are approved on creation.
-    #[arg(long)]
-    lab_mode: bool,
+    /// The shared `--lab-mode` flag: change sets are approved on creation.
+    #[command(flatten)]
+    lab_mode: LabModeArgs,
 
     /// Absolute path to the change-set state file.
     #[arg(long)]
@@ -341,16 +341,16 @@ fn validate_sbom_file(package_dir: &Path) -> Result<()> {
         anyhow::bail!("SBOM must contain 'serde' component");
     }
     let expected_mecmcp_components = [
-        ("mecmcp-audit", "0.36.0"),
-        ("mecmcp-auth", "0.36.0"),
-        ("mecmcp-changeset", "0.36.0"),
-        ("mecmcp-http", "0.36.0"),
-        ("mecmcp-openapi", "0.36.0"),
-        ("mecmcp-redact", "0.36.0"),
-        ("mecmcp-runtime", "0.36.0"),
-        ("mecmcp-secret", "0.36.0"),
-        ("mecmcp-server", "0.36.0"),
-        ("mecmcp-transport", "0.36.0"),
+        ("mecmcp-audit", "0.40.0"),
+        ("mecmcp-auth", "0.40.0"),
+        ("mecmcp-changeset", "0.40.0"),
+        ("mecmcp-http", "0.40.0"),
+        ("mecmcp-openapi", "0.40.0"),
+        ("mecmcp-redact", "0.40.0"),
+        ("mecmcp-runtime", "0.40.0"),
+        ("mecmcp-secret", "0.40.0"),
+        ("mecmcp-server", "0.40.0"),
+        ("mecmcp-transport", "0.40.0"),
     ];
     let mut found_mecmcp: Vec<(String, String)> = Vec::new();
     for c in components {
@@ -574,11 +574,7 @@ async fn main() -> Result<()> {
         return Ok(());
     }
 
-    if lab_mode {
-        tracing::warn!(
-            "--lab-mode: the change-set owner records a waiver. A second principal is not required."
-        );
-    }
+    lab_mode.warn_if_enabled("mecfeedmcp");
     let state_file = cli_state_file
         .or_else(|| config.changeset_state_file.clone())
         .context("feed.json changeset_state_file or --state-file is required")?;
@@ -604,7 +600,7 @@ async fn main() -> Result<()> {
         &state_file,
         policy,
         &config.tenant,
-        lab_mode,
+        lab_mode.lab_mode,
         Duration::from_secs(approval_ttl_secs),
         signing_key,
     )
