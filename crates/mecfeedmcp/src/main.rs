@@ -341,16 +341,16 @@ fn validate_sbom_file(package_dir: &Path) -> Result<()> {
         anyhow::bail!("SBOM must contain 'serde' component");
     }
     let expected_mecmcp_components = [
-        ("mecmcp-audit", "0.40.0"),
-        ("mecmcp-auth", "0.40.0"),
-        ("mecmcp-changeset", "0.40.0"),
-        ("mecmcp-http", "0.40.0"),
-        ("mecmcp-openapi", "0.40.0"),
-        ("mecmcp-redact", "0.40.0"),
-        ("mecmcp-runtime", "0.40.0"),
-        ("mecmcp-secret", "0.40.0"),
-        ("mecmcp-server", "0.40.0"),
-        ("mecmcp-transport", "0.40.0"),
+        ("mecmcp-audit", "0.41.0"),
+        ("mecmcp-auth", "0.41.0"),
+        ("mecmcp-changeset", "0.41.0"),
+        ("mecmcp-http", "0.41.0"),
+        ("mecmcp-openapi", "0.41.0"),
+        ("mecmcp-redact", "0.41.0"),
+        ("mecmcp-runtime", "0.41.0"),
+        ("mecmcp-secret", "0.41.0"),
+        ("mecmcp-server", "0.41.0"),
+        ("mecmcp-transport", "0.41.0"),
     ];
     let mut found_mecmcp: Vec<(String, String)> = Vec::new();
     for c in components {

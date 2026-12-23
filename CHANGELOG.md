@@ -3,7 +3,7 @@
 ## 0.1.0 — unreleased
 
 - The rustls crypto provider is aws-lc-rs (installed explicitly at startup), not ring: TLS now offers the X25519MLKEM768 hybrid post-quantum key exchange by default, and `ring` is out of the dependency graph.
-- **Behaviour change:** `--lab-mode` is the shared mecmcp flag and approves a change set on creation (a `LabMode` waiver, `approver` null), so `plan_feed_change` and `rollback_feed` return an already-approved change. Calling `approve_feed_change` after planning is no longer needed and is refused because the set is already approved. Outside lab mode nothing changes. mecmcp is pinned at v0.40.0.
+- **Behaviour change:** `--lab-mode` is the shared mecmcp flag and approves a change set on creation (a `LabMode` waiver, `approver` null), so `plan_feed_change` and `rollback_feed` return an already-approved change. Calling `approve_feed_change` after planning is no longer needed and is refused because the set is already approved. Outside lab mode nothing changes. mecmcp is pinned at v0.41.0.
 - Workspace scaffold: `mecfeedmcp-core`, `mecfeedmcp`, `mecfeed-serve`.
 - CI, cargo-deny, cargo-audit, gitleaks, CodeQL, packaging conformance.
 - Distroless images and the mecmcp v0.28.1 release pipeline.
