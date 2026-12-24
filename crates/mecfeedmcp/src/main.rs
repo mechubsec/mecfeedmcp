@@ -341,16 +341,16 @@ fn validate_sbom_file(package_dir: &Path) -> Result<()> {
         anyhow::bail!("SBOM must contain 'serde' component");
     }
     let expected_mecmcp_components = [
-        ("mecmcp-audit", "0.40.0"),
-        ("mecmcp-auth", "0.40.0"),
-        ("mecmcp-changeset", "0.40.0"),
-        ("mecmcp-http", "0.40.0"),
-        ("mecmcp-openapi", "0.40.0"),
-        ("mecmcp-redact", "0.40.0"),
-        ("mecmcp-runtime", "0.40.0"),
-        ("mecmcp-secret", "0.40.0"),
-        ("mecmcp-server", "0.40.0"),
-        ("mecmcp-transport", "0.40.0"),
+        ("mecmcp-audit", "0.41.0"),
+        ("mecmcp-auth", "0.41.0"),
+        ("mecmcp-changeset", "0.41.0"),
+        ("mecmcp-http", "0.41.0"),
+        ("mecmcp-openapi", "0.41.0"),
+        ("mecmcp-redact", "0.41.0"),
+        ("mecmcp-runtime", "0.41.0"),
+        ("mecmcp-secret", "0.41.0"),
+        ("mecmcp-server", "0.41.0"),
+        ("mecmcp-transport", "0.41.0"),
     ];
     let mut found_mecmcp: Vec<(String, String)> = Vec::new();
     for c in components {
@@ -692,10 +692,20 @@ async fn main() -> Result<()> {
                 .parse()
                 .with_context(|| format!("parsing {}:{}", args.host, args.port))?;
             let tls = match (&args.tls_cert, &args.tls_key) {
-                (Some(cert), Some(key)) => Some(
-                    mecmcp_transport::load_tls(cert, key, Arc::new(provider))
-                        .context("loading listener TLS")?,
-                ),
+                (Some(cert), Some(key)) => {
+                    let (tls, reloader) =
+                        mecmcp_transport::load_tls_reloadable(cert, key, None, Arc::new(provider))
+                            .context("loading listener TLS")?;
+                    // Its own SIGHUP listener, so it runs whatever else is configured to reload.
+                    mecmcp_runtime::signals::install_hup_handler(move || match reloader.reload() {
+                        Ok(()) => tracing::info!("listener TLS certificate reloaded"),
+                        Err(error) => {
+                            tracing::error!(%error, "listener TLS certificate reload failed; keeping the previous one");
+                        }
+                    })
+                    .context("installing the listener TLS reload handler")?;
+                    Some(tls)
+                }
                 _ => None,
             };
             let limits = mecmcp_transport::LimitsConfig {
