@@ -27,7 +27,7 @@ jobs:
       contents: read
       packages: write
       id-token: write
-    uses: mechubsec/mecmcp/.github/workflows/reusable-release-image.yml@85090da5e657de9c139ce435e030a411e1a1f800 # v0.39.0
+    uses: mechubsec/mecmcp/.github/workflows/reusable-release-image.yml@9dd1d2a410599cedf24a2263bf6e609f3e91b7e7 # v0.40.0
     with:
       image: ghcr.io/${{ github.repository }}/mecfeed-serve
       dockerhub-image: docker.io/mechub/mecfeed-serve
