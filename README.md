@@ -1,17 +1,18 @@
 > [!WARNING]
 > 🚧 **Under construction — not usable.** The MCP server can read MISP and publish an approved snapshot. `mecfeed-serve` serves verified snapshots; auth, abuse limits, and the security review are not done. Do not deploy it.
 
+<p align="center"><img src="docs/assets/mechub-mark.svg" width="64" alt="mechub mark"></p>
+
 <p align="center">
   <picture>
-    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/mechub-mark.svg">
-    <img src="docs/assets/mechub-mark-light.svg" width="72" alt="mechub mark">
+    <source media="(prefers-color-scheme: dark)" srcset="docs/assets/core-axiom.svg">
+    <img src="docs/assets/core-axiom-light.svg" width="604" alt="Core axiom: Deterministic decides. The model explains. A human approves.">
   </picture>
 </p>
 
 <h1 align="center">mecfeedmcp</h1>
 
-<p align="center"><strong>Governed threat-intel → firewall feeds: propose, validate, approve, publish — firewalls pull, nothing is committed per indicator</strong><br>
-<em>a mechub project — sovereign network-security automation</em></p>
+<p align="center">a mechub project — governed threat-intel → firewall feeds: propose, validate, approve, publish — firewalls pull, nothing is committed per indicator</p>
 
 > **Unofficial / community project.** This is an independent community project and does not claim affiliation with or endorsement by Palo Alto Networks, Juniper Networks, Fortinet, Deciso (OPNsense), MISP, Filigran (OpenCTI) or any other vendor. Product names and trademarks are used only to identify the systems with which the software interoperates.
 
