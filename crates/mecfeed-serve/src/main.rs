@@ -18,6 +18,7 @@ use axum::{
     response::{IntoResponse, Response},
     routing::any,
 };
+use axum_server::tls_rustls::RustlsConfig;
 use base64::Engine;
 use clap::Parser;
 use clients::{Clients, Denial};
@@ -35,6 +36,7 @@ use std::{
     sync::{Arc, PoisonError, RwLock},
     time::{SystemTime, UNIX_EPOCH},
 };
+use tokio::signal::unix::{SignalKind, signal};
 
 /// Read-only feed HTTP server. TLS is required; there is no plaintext mode.
 #[derive(Debug, Parser)]
@@ -210,6 +212,9 @@ async fn main() -> Result<()> {
         println!("{}", cert_fingerprint(path)?);
         return Ok(());
     }
+    // Installed before any file is read: an early SIGHUP waits here instead of ending the process.
+    let mut hangup =
+        signal(SignalKind::hangup()).context("installing the TLS reload signal handler")?;
     let (Some(tls_cert), Some(tls_key), Some(feed_config), Some(snapshot_dir)) = (
         args.tls_cert.clone(),
         args.tls_key.clone(),
@@ -246,12 +251,33 @@ async fn main() -> Result<()> {
         }
     };
     check_client_ca(clients.as_deref(), args.client_ca.as_deref())?;
-    let tls = tls::server_config(
-        &tls_cert,
-        &tls_key,
-        args.client_ca.as_deref(),
-        Arc::new(provider),
-    )?;
+    // Startup and SIGHUP load through this one closure, so a reload checks no less.
+    let provider = Arc::new(provider);
+    let client_ca = args.client_ca;
+    let load_tls = move || {
+        tls::server_config(
+            &tls_cert,
+            &tls_key,
+            client_ca.as_deref(),
+            Arc::clone(&provider),
+        )
+    };
+    let tls = RustlsConfig::from_config(load_tls()?);
+    let reloadable = tls.clone();
+    tokio::spawn(async move {
+        while hangup.recv().await.is_some() {
+            match load_tls() {
+                Ok(config) => {
+                    reloadable.reload_from_config(config);
+                    tracing::info!("listener TLS certificate reloaded");
+                }
+                Err(error) => tracing::error!(
+                    error = %format!("{error:#}"),
+                    "listener TLS reload failed; keeping the previous certificate"
+                ),
+            }
+        }
+    });
     let allow = if args.allow_cidr.is_empty() {
         vec![
             "127.0.0.0/8"
@@ -278,9 +304,7 @@ async fn main() -> Result<()> {
 
     tracing::info!(listen = %args.listen, "mecfeed-serve listening (TLS only)");
     axum_server::bind(args.listen)
-        .acceptor(tls::PeerCertAcceptor::new(
-            axum_server::tls_rustls::RustlsConfig::from_config(tls),
-        ))
+        .acceptor(tls::PeerCertAcceptor::new(tls))
         .serve(router.into_make_service_with_connect_info::<SocketAddr>())
         .await
         .context("feed server exited")?;

@@ -2,7 +2,8 @@
 
 ## 0.1.0 — unreleased
 
-- SIGHUP reloads the MCP server's listener TLS certificate and key, so a renewal no longer needs a restart (mechubsec/mecmcp#697). New handshakes get the new pair and open connections stay up. If the new pair is unusable the old one keeps serving and an error is logged. `mecfeed-serve` has its own TLS loading and still needs a restart.
+- SIGHUP reloads the MCP server's listener TLS certificate and key, so a renewal no longer needs a restart (mechubsec/mecmcp#697). New handshakes get the new pair and open connections stay up. If the new pair is unusable the old one keeps serving and an error is logged.
+- SIGHUP (`systemctl reload mecfeed-serve`) re-reads `--tls-cert`, `--tls-key` and `--client-ca` in `mecfeed-serve` (mechubsec/mecfeedmcp#71). New handshakes get the new files and open connections stay up. If they are unusable or do not match, the previous ones keep serving and an error is logged. An existing install needs the new unit (`MECFEEDMCP_FORCE_UNIT=1`) for `systemctl reload`.
 - The rustls crypto provider is aws-lc-rs (installed explicitly at startup), not ring: TLS now offers the X25519MLKEM768 hybrid post-quantum key exchange by default, and `ring` is out of the dependency graph.
 - **Behaviour change:** `--lab-mode` is the shared mecmcp flag and approves a change set on creation (a `LabMode` waiver, `approver` null), so `plan_feed_change` and `rollback_feed` return an already-approved change. Calling `approve_feed_change` after planning is no longer needed and is refused because the set is already approved. Outside lab mode nothing changes. mecmcp is pinned at v0.41.0.
 - Workspace scaffold: `mecfeedmcp-core`, `mecfeedmcp`, `mecfeed-serve`.
