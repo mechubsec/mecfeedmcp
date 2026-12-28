@@ -264,7 +264,7 @@ jobs:
       - name: Build image
         run: docker build --tag mecfeedmcp:ci .
       - name: Conformance
-        uses: mechubsec/mecmcp/packaging/conformance@85090da5e657de9c139ce435e030a411e1a1f800 # v0.39.0
+        uses: mechubsec/mecmcp/packaging/conformance@9dd1d2a410599cedf24a2263bf6e609f3e91b7e7 # v0.40.0
         with:
           staging: staging
           manifest: staging/conformance.toml
