@@ -26,6 +26,11 @@ The installer never enables either unit. Create config and credentials first,
 then `systemctl enable --now mecfeedmcp.service` (and `mecfeed-serve.service`
 once TLS files exist).
 
+After renewing the feed server's certificate, run `systemctl reload mecfeed-serve`
+(or send SIGHUP). It re-reads `tls.crt`, `tls.key` and the `--client-ca` file, if
+set; open connections stay up. A reload that fails logs an error and keeps the
+previous certificate, so check the journal. `clients.json` still needs a restart.
+
 ## Docker
 
 Images: `ghcr.io/mechubsec/mecfeedmcp` and `ghcr.io/mechubsec/mecfeedmcp/mecfeed-serve`
