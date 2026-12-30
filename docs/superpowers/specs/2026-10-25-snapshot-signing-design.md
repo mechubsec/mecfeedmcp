@@ -1,5 +1,7 @@
 # Snapshot signing (issue #4, signing slice)
 
+> Startup and key rotation changed later: see "Snapshot signing" in [operations](../../operations.md#snapshot-signing).
+
 The MCP server signs each published snapshot with Ed25519. mecfeed-serve
 verifies the current snapshot's signature against operator-trusted public
 keys before serving it.

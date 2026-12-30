@@ -18,4 +18,4 @@ pub use handler::{FeedHandler, KNOWN_TOOLS, WRITE_TOOLS};
 pub use http_transport::{build_http_router, serve_http};
 pub use misp::{MappedIndicator, MispClient, MispError, MispPage, MispQuery, MispSource};
 pub use signals::{SighupHandler, install_early_sighup_handler, install_sighup_handler};
-pub use snapshot_key::{SnapshotKeyError, init_key_file, public_key_text};
+pub use snapshot_key::{SnapshotKeyError, SnapshotKeys, init_key_file, public_key_text};

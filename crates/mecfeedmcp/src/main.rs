@@ -2,9 +2,10 @@
 
 use anyhow::{Context, Result};
 use mecfeedmcp::{
-    FeedConfig, FeedHandler, FeedPublisher, KNOWN_TOOLS, MispClient, SighupHandler,
+    FeedConfig, FeedHandler, FeedPublisher, KNOWN_TOOLS, MispClient, SighupHandler, SnapshotKeys,
     install_early_sighup_handler, serve_http,
 };
+use mecfeedmcp_core::PublicKey;
 use mecmcp_auth::{NoGrant, TokenStoreFile};
 use mecmcp_runtime::cli::{Cli, Command, LabModeArgs, ParsedCli, Transport};
 use mecmcp_secret::naming::ServerNaming;
@@ -43,6 +44,11 @@ struct ServerCli {
     /// Ed25519 key that signs each published snapshot (mode 0600, owned by the service user).
     #[arg(long)]
     snapshot_signing_key_file: Option<PathBuf>,
+
+    /// Public key also trusted for the stored snapshots, needed after a key rotation until one
+    /// version is published. Repeatable.
+    #[arg(long = "trusted-snapshot-key", value_name = "PATH")]
+    trusted_snapshot_key: Vec<PathBuf>,
 
     /// Create a new key at --snapshot-signing-key-file, print its public key, then exit.
     #[arg(
@@ -401,6 +407,24 @@ fn validate_package(package_dir: &Path) -> Result<()> {
     Ok(())
 }
 
+/// Load the signing key and every `--trusted-snapshot-key` file.
+fn load_snapshot_keys(signing_key_file: &Path, trusted: &[PathBuf]) -> Result<SnapshotKeys> {
+    let signing_key = mecmcp_audit::signing::load_signing_key(signing_key_file)
+        .with_context(|| format!("loading {}", signing_key_file.display()))?;
+    let extra = trusted
+        .iter()
+        .map(|path| {
+            let text = fs::read_to_string(path)
+                .with_context(|| format!("reading trusted snapshot key {}", path.display()))?;
+            PublicKey::from_base64(&text)
+                .with_context(|| format!("parsing trusted snapshot key {}", path.display()))
+        })
+        .collect::<Result<Vec<_>>>()?;
+    SnapshotKeys::new(signing_key, extra).context(
+        "trusted snapshot keys are not acceptable; do not pass the server's own public key",
+    )
+}
+
 /// Create (`init`) or load the snapshot signing key and return `(public_base64, key_id)`.
 fn snapshot_key_action(path: &Path, init: bool) -> Result<(String, String)> {
     if init {
@@ -417,8 +441,9 @@ fn validate_startup_credentials(
     tokens: Option<&Path>,
     audit_hmac_key: Option<&Path>,
     snapshot_signing_key: Option<&Path>,
+    trusted_snapshot_keys: &[PathBuf],
 ) -> Result<()> {
-    let mut specs = Vec::with_capacity(5);
+    let mut specs = Vec::new();
     specs.push(CredentialFileSpec {
         path: config,
         role: CredentialFileRole::ConfigNoSecret,
@@ -457,6 +482,12 @@ fn validate_startup_credentials(
             required: true,
         });
     }
+    specs.extend(trusted_snapshot_keys.iter().map(|path| CredentialFileSpec {
+        path,
+        role: CredentialFileRole::ConfigNoSecret,
+        description: "trusted snapshot key",
+        required: true,
+    }));
     validate_credential_files(&specs).map_err(anyhow::Error::from)
 }
 
@@ -493,6 +524,7 @@ async fn main() -> Result<()> {
         state_file: cli_state_file,
         approval_timeout_secs: cli_approval_timeout_secs,
         snapshot_signing_key_file,
+        trusted_snapshot_key,
         validate_package: _,
         init_snapshot_signing_key: _,
         print_snapshot_signing_public_key: _,
@@ -528,6 +560,7 @@ async fn main() -> Result<()> {
             .map(|resolved| resolved.path.as_path()),
         args.audit_hmac_key_file.as_deref(),
         snapshot_signing_key_file.as_deref(),
+        &trusted_snapshot_key,
     )
     .context("credential file validation")?;
 
@@ -593,8 +626,7 @@ async fn main() -> Result<()> {
     let policy = config.policy().context("feed.json policy")?;
     let signing_key_file = snapshot_signing_key_file
         .context("--snapshot-signing-key-file is required to publish snapshots")?;
-    let signing_key = mecmcp_audit::signing::load_signing_key(&signing_key_file)
-        .with_context(|| format!("loading {}", signing_key_file.display()))?;
+    let snapshot_keys = load_snapshot_keys(&signing_key_file, &trusted_snapshot_key)?;
     let publisher = FeedPublisher::open(
         &config.snapshot_dir,
         &state_file,
@@ -602,7 +634,7 @@ async fn main() -> Result<()> {
         &config.tenant,
         lab_mode.lab_mode,
         Duration::from_secs(approval_ttl_secs),
-        signing_key,
+        snapshot_keys,
     )
     .map_err(|error| anyhow::anyhow!("opening the feed publisher: {error}"))?;
 
@@ -740,7 +772,8 @@ async fn main() -> Result<()> {
 #[cfg(test)]
 mod tests {
     use super::{
-        AuthMode, ServerCli, resolve_auth_mode, resolve_listener_auth_mode, snapshot_key_action,
+        AuthMode, ServerCli, load_snapshot_keys, resolve_auth_mode, resolve_listener_auth_mode,
+        snapshot_key_action, validate_startup_credentials,
     };
     use mecmcp_runtime::cli::Transport;
     use std::path::Path;
@@ -779,6 +812,78 @@ mod tests {
         let before = std::fs::read(&path).expect("read");
         assert!(snapshot_key_action(&path, true).is_err());
         assert_eq!(std::fs::read(&path).expect("read"), before);
+    }
+
+    #[test]
+    fn trusted_snapshot_key_repeats() {
+        use clap::Parser as _;
+        let parsed = ServerCli::try_parse_from([
+            "mecfeedmcp",
+            "--trusted-snapshot-key",
+            "/tmp/a.pub",
+            "--trusted-snapshot-key",
+            "/tmp/b.pub",
+        ])
+        .expect("parse");
+        assert_eq!(
+            parsed.trusted_snapshot_key,
+            [Path::new("/tmp/a.pub"), Path::new("/tmp/b.pub")]
+        );
+    }
+
+    #[test]
+    fn trusted_snapshot_key_files_are_checked_and_named() {
+        use std::os::unix::fs::PermissionsExt;
+        let dir = tempfile::tempdir().expect("tempdir");
+        let signing = dir.path().join("snapshot-signing.key");
+        snapshot_key_action(&signing, true).expect("init");
+        let (old_public, _) =
+            snapshot_key_action(&dir.path().join("old.key"), true).expect("old key");
+        let public = dir.path().join("old.pub");
+        std::fs::write(&public, format!("{old_public}\n")).expect("write");
+        let set_mode = |mode: u32| {
+            std::fs::set_permissions(&public, std::fs::Permissions::from_mode(mode))
+                .expect("chmod");
+        };
+        let config = dir.path().join("feed.json");
+        std::fs::write(&config, "{}").expect("config");
+        std::fs::set_permissions(&config, std::fs::Permissions::from_mode(0o640)).expect("chmod");
+        let validate = || {
+            validate_startup_credentials(
+                &config,
+                None,
+                None,
+                None,
+                None,
+                std::slice::from_ref(&public),
+            )
+        };
+        let trusted = std::slice::from_ref(&public);
+        let named = public.display().to_string();
+
+        set_mode(0o640);
+        validate().expect("0640 is accepted");
+        load_snapshot_keys(&signing, trusted).expect("keys load");
+
+        set_mode(0o660);
+        let error = validate().expect_err("group-writable");
+        assert!(format!("{error:#}").contains(&named), "{error:#}");
+
+        let (own_public, _) = snapshot_key_action(&signing, false).expect("own key");
+        std::fs::write(&public, format!("{own_public}\n")).expect("write");
+        let error = load_snapshot_keys(&signing, trusted)
+            .err()
+            .expect("own key");
+        assert!(
+            format!("{error:#}").contains("do not pass the server's own public key"),
+            "{error:#}"
+        );
+
+        std::fs::write(&public, "not a key\n").expect("write");
+        let error = load_snapshot_keys(&signing, trusted)
+            .err()
+            .expect("bad key");
+        assert!(format!("{error:#}").contains(&named), "{error:#}");
     }
 
     #[test]

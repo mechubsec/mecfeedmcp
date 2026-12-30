@@ -311,9 +311,9 @@ remote clients use an SSH tunnel or a TLS reverse proxy, never
   nothing is listening and `421` means the allowed-host list is wrong.
 - For `mecfeed-serve`: `curl --cacert <ca.pem> https://<host>:8443/healthz`
   should answer without credentials from an allowed CIDR, and
-  `.../feeds/<format>/<kind>` without credentials should answer `401`. A `503`
-  from a feed path means no verified snapshot has been published yet, which is
-  expected before the first publish.
+  `.../feeds/<format>/<kind>` without credentials should answer `401`. With
+  credentials, `404` means nothing has been published yet, and `503` means the
+  stored snapshots do not verify.
 - Re-check that `credentials.env`, any API-key file, the TLS key and
   `tokens.json` are mode `600`.
 - Report what was installed and where, the version and digest or checksum, the

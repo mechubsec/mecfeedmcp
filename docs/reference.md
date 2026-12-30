@@ -54,7 +54,7 @@ Feeds are at `/feeds/<format>/<kind>`. Formats: `panos-edl` (PAN-OS External Dyn
 - Rust with rustls (no OpenSSL) and `#![forbid(unsafe_code)]`; `cargo-deny` and `cargo-audit` run in CI.
 - GET and HEAD only on a fixed set of routes: no directory listing, uploads or admin endpoints.
 - TLS only. Clients authenticate with HTTP Basic or a client certificate, behind a client CIDR allowlist (loopback only unless `--allow-cidr` is given). `--allow-anonymous-feeds` turns client authentication off.
-- Each snapshot is signed with Ed25519. A current snapshot that does not verify is not served (503). `ETag` and `If-None-Match` let firewalls fetch only on change.
+- Each snapshot is signed with Ed25519, and each version's digest includes its parent's, so the newest signature covers the whole history. A snapshot set that does not verify is not served (503). The MCP server makes the same check when it starts. `ETag` and `If-None-Match` let firewalls fetch only on change.
 - Connections, request rate, header size, idle time and stalled downloads are limited; see [Limits](operations.md#limits).
 - Each answered feed request writes one audit line with the client, feed, result and snapshot version; see [Access log](operations.md#access-log).
 - **Not done:** the security review.

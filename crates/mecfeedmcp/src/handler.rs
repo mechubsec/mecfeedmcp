@@ -800,7 +800,8 @@ mod tests {
                 "lab",
                 lab_mode,
                 Duration::from_secs(900),
-                mecmcp_audit::signing::generate_keypair().0,
+                crate::SnapshotKeys::new(mecmcp_audit::signing::generate_keypair().0, Vec::new())
+                    .expect("keys"),
             )
             .expect("open"),
         );

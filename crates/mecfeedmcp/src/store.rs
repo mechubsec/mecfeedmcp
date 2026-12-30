@@ -1,5 +1,6 @@
 //! Snapshot directory. Writes stay under the directory the caller opened.
 //! A snapshot is current only after its file and signature are re-read and the pointer moves.
+//! Opening the directory verifies the latest version's signature.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::{Read, Write};
@@ -7,9 +8,11 @@ use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use mecfeedmcp_core::{
-    FeedVersions, Limits, Policy, SIGNATURE_FILE_NAME, SnapshotDocument, VersionError,
-    parse_signature_file,
+    FeedVersions, Limits, Policy, SIGNATURE_FILE_MAX_BYTES, SIGNATURE_FILE_NAME, SignatureError,
+    SnapshotDocument, TrustedKeys, VersionError, parse_signature_file,
 };
+use rustix::fs::{Mode, OFlags};
+use rustix::io::Errno;
 use thiserror::Error;
 
 /// Why a snapshot directory operation failed.
@@ -27,14 +30,28 @@ pub enum StoreError {
     /// The documents on disk do not form one feed log.
     #[error("snapshot log is not acceptable")]
     Log,
+    /// A stored version is refused.
+    #[error("stored version {version}: {reason}")]
+    StoredVersion {
+        /// Number of the refused version.
+        version: u64,
+        /// Why it is refused.
+        reason: &'static str,
+    },
 }
 
-/// Open `dir`, creating it when absent, and load a checked log.
+/// Open `dir`, creating it when absent, and load a checked log whose latest
+/// version carries a signature by one of the `trusted` keys.
 ///
 /// # Errors
 ///
-/// Returns [`StoreError`] when the directory or the log is not acceptable.
-pub fn open_dir(dir: &Path, policy: Policy) -> Result<(PathBuf, FeedVersions), StoreError> {
+/// Returns [`StoreError`] when the directory, the log or that signature is not
+/// acceptable.
+pub fn open_dir(
+    dir: &Path,
+    policy: Policy,
+    trusted: &TrustedKeys,
+) -> Result<(PathBuf, FeedVersions), StoreError> {
     if !dir.is_absolute() {
         return Err(StoreError::Directory);
     }
@@ -50,6 +67,11 @@ pub fn open_dir(dir: &Path, policy: Policy) -> Result<(PathBuf, FeedVersions), S
         return Err(StoreError::Directory);
     }
     let versions = load_versions(&canonical, policy)?;
+    // Only the latest signature is read: its digest covers the whole history.
+    if let Some(latest) = versions.latest() {
+        let manifest = latest.manifest();
+        verify_signature(&canonical, manifest.number(), manifest.digest(), trusted)?;
+    }
     Ok((canonical, versions))
 }
 
@@ -143,7 +165,9 @@ fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError>
         if document.number != *number {
             return Err(StoreError::Log);
         }
-        versions.import_document(document, 0).map_err(map_version)?;
+        versions
+            .import_document(document, 0)
+            .map_err(|error| map_version(error, *number))?;
     }
     versions.update_policy(policy);
     match (current, numbers.last().copied()) {
@@ -153,10 +177,61 @@ fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError>
     }
 }
 
-fn map_version(error: VersionError) -> StoreError {
-    match error {
-        VersionError::Digest => StoreError::Digest,
-        _ => StoreError::Log,
+fn verify_signature(
+    dir: &Path,
+    number: u64,
+    digest: &str,
+    trusted: &TrustedKeys,
+) -> Result<(), StoreError> {
+    let refused = |reason| StoreError::StoredVersion {
+        version: number,
+        reason,
+    };
+    let unreadable = "the signature is not a readable regular file";
+    let path = version_dir(dir, number)?.join(SIGNATURE_FILE_NAME);
+    // NONBLOCK keeps the open of a FIFO from waiting for a writer.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = rustix::fs::open(&path, flags, Mode::empty()).map_err(|error| {
+        refused(if error == Errno::NOENT {
+            "the signature is missing"
+        } else {
+            unreadable
+        })
+    })?;
+    let file = File::from(file);
+    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
+        return Err(refused(unreadable));
+    }
+    let mut bytes = Vec::new();
+    // One byte past the cap, so an oversized file fails the parse.
+    file.take(SIGNATURE_FILE_MAX_BYTES as u64 + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|_| refused(unreadable))?;
+    let signature =
+        parse_signature_file(&bytes).map_err(|_| refused("the signature is malformed"))?;
+    trusted.verify(digest, &signature).map_err(|error| {
+        refused(match error {
+            SignatureError::UnknownKey => {
+                "the signature names a key that is not trusted; pass its public key with \
+                 --trusted-snapshot-key"
+            }
+            _ => "the signature does not verify",
+        })
+    })
+}
+
+fn map_version(error: VersionError, number: u64) -> StoreError {
+    let reason = match error {
+        VersionError::Digest => {
+            "the digest does not match; for a store written by an earlier build see \
+             \"Upgrading from an earlier build\" in docs/operations.md"
+        }
+        VersionError::Row => "a row is not accepted",
+        _ => return StoreError::Log,
+    };
+    StoreError::StoredVersion {
+        version: number,
+        reason,
     }
 }
 
