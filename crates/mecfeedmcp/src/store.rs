@@ -40,6 +40,10 @@ pub enum StoreError {
     },
 }
 
+/// Why the version just past `current` is refused.
+pub const UNFINISHED_REASON: &str =
+    "its publish did not finish; see \"A publish that did not finish\" in docs/operations.md";
+
 /// Open `dir`, creating it when absent, and load a checked log whose latest
 /// version carries a signature by one of the `trusted` keys.
 ///
@@ -91,8 +95,11 @@ pub fn write_snapshot_file(
         return Err(StoreError::File);
     }
     fs::create_dir_all(&version_dir).map_err(|_| StoreError::File)?;
+    // The new directory entries are synced too, so the version is durable before `current` moves.
     let published = write_snapshot(&version_dir, document)
-        .and_then(|()| write_signature(&version_dir, signature));
+        .and_then(|()| write_signature(&version_dir, signature))
+        .and_then(|()| sync_dir(&dir.join("versions")))
+        .and_then(|()| sync_dir(dir));
     if published.is_err() {
         let _ = fs::remove_dir_all(&version_dir);
     }
@@ -189,6 +196,15 @@ fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError>
         return Err(StoreError::Log);
     }
     let current = current_number(dir)?;
+    // Before the documents are read: a stop part way can leave this one incomplete.
+    if let Some(latest) = numbers.last().copied()
+        && current.unwrap_or(0).checked_add(1) == Some(latest)
+    {
+        return Err(StoreError::StoredVersion {
+            version: latest,
+            reason: UNFINISHED_REASON,
+        });
+    }
     // History is verified under the baseline (chain + hard floors) so a new
     // allowlist entry cannot reject old versions; the operator policy then
     // applies to new plans and to render. A recorded broad exception stays
@@ -365,9 +381,11 @@ fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument, StoreError> {
 fn write_current(dir: &Path, number: u64) -> Result<(), StoreError> {
     let partial = dir.join("current.next");
     let final_path = dir.join("current");
-    if is_symlink(&partial) || is_symlink(&final_path) {
+    if is_symlink(&final_path) {
         return Err(StoreError::File);
     }
+    // Left behind when a write stopped part way; `write_new` needs the name free.
+    let _ = fs::remove_file(&partial);
     write_new(&partial, format!("{number}\n").as_bytes(), 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
     sync_dir(dir)?;
@@ -401,10 +419,8 @@ fn write_signature(version_dir: &Path, signature: &[u8]) -> Result<(), StoreErro
     }
     write_new(&partial, signature, 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
-    let mut read_back = Vec::new();
-    File::open(&final_path)
-        .and_then(|mut file| file.read_to_end(&mut read_back))
-        .map_err(|_| StoreError::File)?;
+    let read_back =
+        read_capped(&final_path, SIGNATURE_FILE_MAX_BYTES).map_err(|_| StoreError::File)?;
     if read_back != signature || parse_signature_file(&read_back).is_err() {
         return Err(StoreError::File);
     }

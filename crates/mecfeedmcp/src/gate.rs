@@ -82,7 +82,7 @@ pub enum GateError {
         /// The record file.
         path: PathBuf,
     },
-    /// The record of the last published version could not be read or written.
+    /// The record of the last published version could not be read or is malformed.
     /// Only [`FeedPublisher::open`] returns this.
     #[error("the record of the last published version is not usable: {}", path.display())]
     PublishedRecord {
@@ -230,8 +230,11 @@ impl FeedPublisher {
         if !state_file.is_absolute() {
             return Err(GateError::Store);
         }
-        let (snapshot_dir, versions) =
-            store::open_dir(snapshot_dir, policy, &keys.trusted).map_err(map_store)?;
+        let mut published = state_file.as_os_str().to_owned();
+        published.push(".published");
+        let published = PathBuf::from(published);
+        let (snapshot_dir, versions) = store::open_dir(snapshot_dir, policy, &keys.trusted)
+            .map_err(|error| map_open(error, &published))?;
         let limits = OperationLimits {
             max_actions_per_set: 100,
             ..OperationLimits::default()
@@ -239,9 +242,6 @@ impl FeedPublisher {
         let coordinator =
             ChangesetCoordinator::load(Some(state_file), limits, approval_ttl, lab_mode)
                 .map_err(|_| GateError::Store)?;
-        let mut published = state_file.as_os_str().to_owned();
-        published.push(".published");
-        let published = PathBuf::from(published);
         check_published(&published, &versions)?;
         Ok(Self {
             coordinator,
@@ -653,14 +653,7 @@ impl DeviceTransaction for FeedTransaction {
             let _ = store::remove_version(&inner.snapshot_dir, document.number);
             return Err(TxError::Store);
         }
-        // The publish stands without its record; the next start writes it.
-        if store::write_published(&inner.published, document.number, &document.digest).is_err() {
-            tracing::error!(
-                version = document.number,
-                path = %inner.published.display(),
-                "the published version was not recorded"
-            );
-        }
+        record_published(&inner.published, document.number, &document.digest);
         Ok(CommitOutcome::Reconciled {
             succeeded: true,
             job_id: None,
@@ -804,10 +797,9 @@ fn check_principal(value: &str) -> Result<(), GateError> {
 /// Require the log to hold the recorded version, and bring the record up to the
 /// latest one.
 fn check_published(record: &Path, versions: &FeedVersions) -> Result<(), GateError> {
-    let unusable = |_| GateError::PublishedRecord {
+    let published = store::read_published(record).map_err(|_| GateError::PublishedRecord {
         path: record.to_path_buf(),
-    };
-    let published = store::read_published(record).map_err(unusable)?;
+    })?;
     if let Some((number, digest)) = &published
         && versions
             .document(*number)
@@ -822,10 +814,45 @@ fn check_published(record: &Path, versions: &FeedVersions) -> Result<(), GateErr
         return Ok(());
     };
     let manifest = latest.manifest();
-    if published.is_some_and(|(number, _)| number == manifest.number()) {
-        return Ok(());
+    if published.is_none_or(|(number, _)| number != manifest.number()) {
+        record_published(record, manifest.number(), manifest.digest());
     }
-    store::write_published(record, manifest.number(), manifest.digest()).map_err(unusable)
+    Ok(())
+}
+
+/// Record `number` as the last published version. A failure is logged only: the
+/// version is published, and the next start writes the record.
+fn record_published(record: &Path, number: u64, digest: &str) {
+    if store::write_published(record, number, digest).is_err() {
+        tracing::error!(
+            version = number,
+            path = %record.display(),
+            "the published version was not recorded"
+        );
+    }
+}
+
+/// [`map_store`] for opening. A version past `current` that the record names was
+/// published, so it must not be reported as unfinished.
+fn map_open(error: StoreError, record: &Path) -> GateError {
+    let StoreError::StoredVersion {
+        version,
+        reason: store::UNFINISHED_REASON,
+    } = error
+    else {
+        return map_store(error);
+    };
+    match store::read_published(record) {
+        Ok(Some((number, _))) if number >= version => GateError::StoredVersion {
+            version,
+            reason: "the record of the last published version names it, but current does not; \
+                     restore current",
+        },
+        Ok(_) => map_store(error),
+        Err(_) => GateError::PublishedRecord {
+            path: record.to_path_buf(),
+        },
+    }
 }
 
 fn map_store(error: StoreError) -> GateError {
@@ -1939,5 +1966,84 @@ mod tests {
             publisher.latest().expect("lock").expect("latest").version,
             1
         );
+    }
+
+    const UNFINISHED: &str =
+        "its publish did not finish; see \"A publish that did not finish\" in docs/operations.md";
+
+    #[tokio::test]
+    async fn a_leftover_current_pointer_does_not_block_a_publish() {
+        let fix = fixture();
+        let publisher = open(&fix, true);
+        fs::write(fix.snapshots.join("current.next"), "7\n").expect("write");
+        publish_values(&publisher, &["1.0.0.1"]).await;
+        let current = fs::read_to_string(fix.snapshots.join("current")).expect("current");
+        assert_eq!(current, "1\n");
+    }
+
+    #[tokio::test]
+    async fn an_unfinished_publish_is_named_and_can_be_moved_away() {
+        for published in [0, 1] {
+            let fix = fixture();
+            let publisher = open(&fix, true);
+            let current = fix.snapshots.join("current");
+            let mut kept = None;
+            if published == 1 {
+                publish_values(&publisher, &["1.0.0.1"]).await;
+                kept = Some(record(&fix));
+            }
+            publish_values(&publisher, &["1.0.0.2"]).await;
+            drop(publisher);
+            // As left by a stop before the pointer moved.
+            match kept {
+                Some(line) => {
+                    fs::write(&current, "1\n").expect("write");
+                    fs::write(record_path(&fix), line).expect("write");
+                }
+                None => {
+                    fs::remove_file(&current).expect("remove");
+                    fs::remove_file(record_path(&fix)).expect("remove");
+                }
+            }
+            let version = published + 1;
+            let directory = fix.snapshots.join(format!("versions/{version}"));
+            assert_eq!(open_error(&fix), refused(version, UNFINISHED));
+            fs::remove_file(directory.join("snapshot.json")).expect("remove");
+            assert_eq!(open_error(&fix), refused(version, UNFINISHED));
+            fs::rename(&directory, fix.snapshots.join("aside")).expect("move");
+            drop(open(&fix, true));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_recorded_version_ahead_of_current_is_not_called_unfinished() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1", "1.0.0.2"]).await;
+        fs::write(fix.snapshots.join("current"), "1\n").expect("write");
+        assert_eq!(
+            open_error(&fix),
+            refused(
+                2,
+                "the record of the last published version names it, but current does not; \
+                 restore current"
+            )
+        );
+        fs::write(record_path(&fix), "not a record").expect("write");
+        assert!(matches!(
+            open_error(&fix),
+            GateError::PublishedRecord { .. }
+        ));
+    }
+
+    #[tokio::test]
+    async fn a_start_goes_on_when_the_record_cannot_be_written() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        fs::remove_file(record_path(&fix)).expect("remove");
+        let mut partial = record_path(&fix).into_os_string();
+        partial.push(".partial");
+        fs::create_dir(&partial).expect("dir");
+        drop(open(&fix, true));
+        assert!(!record_path(&fix).exists());
     }
 }
