@@ -298,12 +298,13 @@ fine: it holds only hashes of 32-byte secrets and fingerprints). Mount it at
 
 ## Limits
 
-`mecfeed-serve` limits what one client can take. Only the request rate can be
-changed, and no limit can be turned off.
+`mecfeed-serve` limits what one client can take. Only the request and connection
+rate can be changed, and no limit can be turned off.
 
 | Limit | Value | When exceeded |
 |---|---|---|
 | Open connections | 128 in total, 16 per address | closed before TLS |
+| New connections per address | 60 per minute, with a burst of 60 | closed before TLS |
 | TLS handshake | 10 s | closed |
 | Reading a request's headers, and idle time between requests | 10 s | closed |
 | Connection reuse | 60 s after it opened | the response in progress finishes, then closed |
@@ -319,16 +320,17 @@ stalled one is closed within two minutes. HTTP/2 is refused.
 
 Firewalls share one budget when they are behind one NAT address, in one IPv6
 /64, or behind Docker's port mapping. If many do, raise the rate with
-`--requests-per-minute <N>`, which also sets the burst. The 16 connections per
+`--requests-per-minute <N>`, which also sets the burst and the rate of new
+connections. The 16 connections per
 address cannot be raised, and an idle connection holds its place for up to 10 s.
 If they reach it, use host networking for Docker, or let the firewalls connect
 from separate addresses (separate /64s for IPv6).
 
 A host outside `--allow-cidr` sees a closed connection, not a 403. Each refusal
 is logged as `client refused` with `client_ip` and a `reason`: `cidr`,
-`connections-per-address`, `connections-total` or `rate`. The log has at most one
-line per address and reason each minute, for up to 4096 addresses. Connections closed for being idle or
-too slow are not logged.
+`connections-per-address`, `connections-total`, `connection-rate` or `rate`. The
+log has at most one line per address and reason each minute, for up to 4096
+addresses. Connections closed for being idle or too slow are not logged.
 
 ## Tokens and audit
 

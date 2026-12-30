@@ -29,6 +29,7 @@ distributed flood is out of scope; that belongs to the network in front of serve
 |---|---|---|
 | Open connections, total | 128 | dropped before TLS |
 | Open connections, per address | 16 | dropped before TLS |
+| New connections per address | burst of 60, refilled at 60 per minute | dropped before TLS |
 | TLS handshake | 10 s | closed |
 | Reading one request's headers, and idle keep-alive | 10 s | closed |
 | Connection reuse | 60 s after it opened | the response in progress finishes, then closed |
@@ -42,6 +43,8 @@ Why these values:
   one blocking thread. That stays below the unit's `TasksMax=256`.
 - Burst of 60: a firewall that polls three feeds with HEAD then GET makes 6
   requests per refresh, so ten firewalls behind one NAT address can refresh together.
+- New connections use the request number: a client needs at most one connection per
+  request, so a client inside its request rate never reaches it.
 - 60 s reuse limit: it stops one client holding a slot by asking again and again. It
   never cuts a response short.
 - 32 KiB per 60 s means a floor of about 1 KiB/s in practice: the kernel accepts data in
@@ -52,7 +55,7 @@ For the caps and the rate, an address is one IPv4 address or one IPv6 /64, and I
 IPv6 counts as IPv4. How `--allow-cidr` matches does not change.
 
 One new flag, `--requests-per-minute <N>` (default 60, minimum 1), sets both the
-burst and the refill, for sites with many firewalls behind one address. The other
+burst and the refill of requests and of new connections, for sites with many firewalls behind one address. The other
 values are constants. There is no flag to turn limits off.
 
 ## Design
@@ -62,7 +65,9 @@ reads the peer address and, in order:
 
 1. Drops a peer outside `--allow-cidr`.
 2. Takes a per-address slot and a total slot, or drops the connection.
-3. Wraps the TCP stream in a guard that holds the slot and checks download progress.
+3. Spends one token from the address's connection bucket, or drops the connection. This
+   comes after the caps, so a connection they refuse costs nothing.
+4. Wraps the TCP stream in a guard that holds the slot and checks download progress.
    Dropping the stream, for any reason, frees the slot.
 
 **Download progress.** hyper hands the whole response to the socket at once, so
@@ -94,7 +99,7 @@ authentication, and it is the only key in `--allow-anonymous-feeds` mode.
 
 **Logging.** One `info` line per address and reason per minute, not one per
 dropped request, so a flood cannot fill the log. It remembers up to 4096 addresses. It has the address and the reason
-(`cidr`, `connections-per-address`, `connections-total`, `rate`).
+(`cidr`, `connections-per-address`, `connections-total`, `connection-rate`, `rate`).
 
 **Dependencies.** No new crates. The limiter in `mecmcp-transport` is not reused:
 serve deliberately has no mecmcp dependency, and that crate would pull in the whole
@@ -115,9 +120,8 @@ MCP stack. The bucket is about 40 lines.
 - Behind Docker's userland proxy or a NAT, or in one IPv6 /64, all clients share one
   budget. Use host networking or raise `--requests-per-minute`. The 16-connection cap can
   bind first when many firewalls pull several feeds at once.
-- TLS handshakes are not rate-limited: an allowed host that connects, handshakes and
-  closes in a loop spends CPU without spending its request budget. `main` is the same. A
-  per-address connection rate would be a follow-up.
+- The handshake rate is per address. Many allowed addresses, or an allowed IPv6 range
+  wider than a /64, can together still spend CPU. Keep `--allow-cidr` narrow.
 - How PAN-OS and Junos react to a 429 or a dropped connection, and whether they keep
   the last good list, is not verified here. #5 must check it.
 
@@ -141,6 +145,8 @@ limits struct, so tests can use short values. TLS tests use a real listener.
 - Headers over 16 KiB give 431. An HTTP/2 preface is refused.
 - The request over the burst gives 429 with `Retry-After`; a refill allows the next;
   a second address is unaffected; 401 responses count.
+- A client that reconnects past its budget is dropped before TLS. A refill admits it, a
+  cap refusal costs no budget, and requests keep their own.
 - Two addresses in one IPv6 /64 share a bucket. The map never exceeds its cap.
 - `--requests-per-minute 0` is refused at startup.
 - The existing SIGHUP reload and client-authentication tests still pass.
