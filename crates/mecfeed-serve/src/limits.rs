@@ -167,7 +167,8 @@ impl Gate {
         make_room(&mut noted, &key, |last| *last);
         noted.insert(key, now);
         drop(noted);
-        tracing::info!(client_ip = %address.to_canonical(), reason, "client refused");
+        // The raw form, because that is what the allowlist matched.
+        tracing::info!(client_ip = %address, reason, "client refused");
         true
     }
 

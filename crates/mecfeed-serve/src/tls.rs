@@ -22,7 +22,7 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
-    time::Instant,
+    time::{Duration, Instant},
 };
 use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
@@ -86,6 +86,9 @@ pub(crate) fn server_config(
     Ok(Arc::new(config))
 }
 
+/// Time a client has to finish the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
 /// When the connection was accepted.
 #[derive(Clone, Copy, Debug)]
 pub(crate) struct Opened(pub(crate) Instant);
@@ -101,7 +104,9 @@ impl PeerCertAcceptor {
     /// Wrap a rustls config behind the gate.
     pub(crate) fn new(config: RustlsConfig, gate: Arc<Gate>) -> Self {
         Self {
-            inner: RustlsAcceptor::new(config).acceptor(LimitAcceptor { gate }),
+            inner: RustlsAcceptor::new(config)
+                .handshake_timeout(HANDSHAKE_TIMEOUT)
+                .acceptor(LimitAcceptor { gate }),
         }
     }
 }

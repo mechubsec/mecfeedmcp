@@ -93,7 +93,7 @@ The key is the address, not the client name: it has to work before
 authentication, and it is the only key in `--allow-anonymous-feeds` mode.
 
 **Logging.** One `info` line per address and reason per minute, not one per
-dropped request, so a flood cannot fill the log. It has the address and the reason
+dropped request, so a flood cannot fill the log. It remembers up to 4096 addresses. It has the address and the reason
 (`cidr`, `connections-per-address`, `connections-total`, `rate`).
 
 **Dependencies.** No new crates. The limiter in `mecmcp-transport` is not reused:
@@ -112,8 +112,12 @@ MCP stack. The bucket is about 40 lines.
 
 - Eight allowlisted addresses at 16 connections each can still fill all 128 slots.
   Each must keep asking, reading or reconnecting to do it. Keep `--allow-cidr` narrow.
-- Behind Docker's userland proxy or a NAT, all clients share one address and so one
-  budget. Use host networking or raise `--requests-per-minute`.
+- Behind Docker's userland proxy or a NAT, or in one IPv6 /64, all clients share one
+  budget. Use host networking or raise `--requests-per-minute`. The 16-connection cap can
+  bind first when many firewalls pull several feeds at once.
+- TLS handshakes are not rate-limited: an allowed host that connects, handshakes and
+  closes in a loop spends CPU without spending its request budget. `main` is the same. A
+  per-address connection rate would be a follow-up.
 - How PAN-OS and Junos react to a 429 or a dropped connection, and whether they keep
   the last good list, is not verified here. #5 must check it.
 

@@ -317,16 +317,17 @@ rate, including `/healthz` and failed logins.
 A download may take as long as it needs while it keeps up about 1 KiB/s. A
 stalled one is closed within two minutes. HTTP/2 is refused.
 
-Clients behind one NAT address, or behind Docker's port mapping, share one
-budget. If many firewalls share an address, raise the rate with
+Firewalls share one budget when they are behind one NAT address, in one IPv6
+/64, or behind Docker's port mapping. If many do, raise the rate with
 `--requests-per-minute <N>`, which also sets the burst. The 16 connections per
-address cannot be raised, so give such firewalls separate addresses if they
-reach it.
+address cannot be raised, and an idle connection holds its place for up to 10 s.
+If they reach it, use host networking for Docker, or let the firewalls connect
+from separate addresses (separate /64s for IPv6).
 
 A host outside `--allow-cidr` sees a closed connection, not a 403. Each refusal
 is logged as `client refused` with `client_ip` and a `reason`: `cidr`,
 `connections-per-address`, `connections-total` or `rate`. The log has at most one
-line per address and reason each minute. Connections closed for being idle or
+line per address and reason each minute, for up to 4096 addresses. Connections closed for being idle or
 too slow are not logged.
 
 ## Tokens and audit
