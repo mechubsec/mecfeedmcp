@@ -918,3 +918,30 @@ fn per_change_cap_does_not_limit_the_live_feed() {
     ));
     assert_eq!(feed.latest().expect("snap").entries().len(), 2);
 }
+
+#[test]
+fn stored_source_labels_are_screened_like_new_ones() {
+    for source in ["", "la\tb", "la\nb", &"x".repeat(129)] {
+        let row = FeedIndicator::from_row(
+            IndicatorKind::Ip,
+            "1.0.0.1".to_string(),
+            source.to_string(),
+            50,
+            NOW,
+            NOW,
+            NOW + WEEK,
+            false,
+        );
+        let (content_digest, digest) =
+            crate::version::testing_digest(1, None, std::slice::from_ref(&row));
+        let mut document = log_of(&["1.0.0.1"]).document(1).expect("document");
+        document.entries[0].source = source.to_string();
+        document.content_digest = content_digest;
+        document.digest = digest;
+        assert_eq!(
+            FeedVersions::open(empty_policy()).import_document(document, NOW),
+            Err(VersionError::Row),
+            "{source:?}"
+        );
+    }
+}

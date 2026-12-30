@@ -398,6 +398,7 @@ pub(crate) fn screen(entry: &FeedIndicator, policy: &Policy, now: i64) -> Result
 /// History must still load after a row's lifetime has passed. Expiry is
 /// enforced when the row is rendered or carried into a new version.
 pub(crate) fn screen_stored(entry: &FeedIndicator, policy: &Policy) -> Result<(), EntryError> {
+    check_source(&entry.source)?;
     let indicator = Indicator {
         kind: entry.kind,
         value: entry.value.clone(),
@@ -498,17 +499,23 @@ struct Meta {
     expires_at: i64,
 }
 
-fn metadata(entry: &ProposedEntry, policy: &Policy, now: i64) -> Result<Meta, EntryError> {
-    if entry.confidence > 100 {
-        return Err(EntryError::Confidence);
-    }
-    let source = entry.source.trim();
+/// A source label is one token of at most `MAX_SOURCE_BYTES` bytes.
+fn check_source(source: &str) -> Result<(), EntryError> {
     if source.is_empty()
         || source.len() > MAX_SOURCE_BYTES
         || source.chars().any(|c| c.is_control() || c.is_whitespace())
     {
         return Err(EntryError::Source);
     }
+    Ok(())
+}
+
+fn metadata(entry: &ProposedEntry, policy: &Policy, now: i64) -> Result<Meta, EntryError> {
+    if entry.confidence > 100 {
+        return Err(EntryError::Confidence);
+    }
+    let source = entry.source.trim();
+    check_source(source)?;
     if entry.first_seen > now || entry.last_seen > now || entry.first_seen > entry.last_seen {
         return Err(EntryError::Timestamp);
     }
