@@ -424,6 +424,30 @@ fn the_audit_file_ignores_rust_log_and_is_reopened_on_sighup() {
 }
 
 #[test]
+fn a_failed_audit_reopen_keeps_the_old_file_and_still_reloads_tls() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("feed.json"), r#"{"version":1}"#).unwrap();
+    let (logs, moved) = (dir.path().join("logs"), dir.path().join("moved"));
+    std::fs::create_dir(&logs).unwrap();
+    let (port, first, second) = (free_port(), issue(), issue());
+    let mut command = serve_command(dir.path(), port, &first);
+    command
+        .arg("--allow-anonymous-feeds")
+        .arg("--audit-log-file")
+        .arg(logs.join("audit.jsonl"));
+    let server = Server::spawn(command);
+    wait_for_listener(port, &first);
+
+    std::fs::rename(&logs, &moved).unwrap();
+    write_pair(dir.path(), &second, &second);
+    server.hangup();
+    server.wait_for_log("audit log reopen failed");
+    server.wait_for_log(RELOADED);
+    missing_page(port, &[&second]);
+    assert_eq!(audit_records(&moved.join("audit.jsonl")).len(), 1);
+}
+
+#[test]
 fn an_audit_file_that_cannot_be_opened_stops_startup() {
     let dir = tempfile::tempdir().unwrap();
     std::fs::write(dir.path().join("feed.json"), r#"{"version":1}"#).unwrap();

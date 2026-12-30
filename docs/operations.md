@@ -337,16 +337,16 @@ reason `download-stalled`. Connections closed for being idle are not logged.
 
 ## Access log
 
-`mecfeed-serve` writes one line for each request, so you can see which version a
-firewall last got and who was refused. The packaged unit writes JSON to
+`mecfeed-serve` writes one line for each request it answers, so you can see which
+version a firewall last got and who was refused. The packaged unit writes JSON to
 `/var/lib/mecfeed-serve/audit.jsonl` (`--audit-log-file`) and to the journal
 (`--audit-format json`). In a container the lines go to stderr. They stay on this
 host: nothing forwards them.
 
+The last version each client got, by feed, and when. It also reads the rotated files:
+
 ```sh
-# The last version each client got, by feed
-jq -r '.fields | select(.result == "ok") | [.caller, .feed, .version] | @tsv' \
-  /var/lib/mecfeed-serve/audit.jsonl | awk '{ last[$1 " " $2] = $3 } END { for (key in last) print key, last[key] }'
+zcat -f /var/lib/mecfeed-serve/audit.jsonl* | jq -rR 'fromjson? | select(.fields.result == "ok") | [.timestamp, .fields.caller, .fields.feed, .fields.version] | @tsv' | sort | awk -F'\t' '{ last[$2 "\t" $3] = $4 "\t" $1 } END { for (key in last) print key "\t" last[key] }'
 ```
 
 | Field | Value |
@@ -363,15 +363,28 @@ jq -r '.fields | select(.result == "ok") | [.caller, .feed, .version] | @tsv' \
 - **A 200 means served, not received.** If the client then stalls, a second line
   has the reason `download-stalled`.
 - **Not logged:** passwords, user names that are not in `clients.json`, paths,
-  queries, a `/healthz` answered 200, and requests refused before they are
-  understood, such as headers over 16 KiB.
+  queries, a `/healthz` answered 200, failed TLS handshakes (including a client
+  certificate from the wrong CA), and requests refused before they are understood,
+  such as headers over 16 KiB. Requests over the rate share one line a minute.
 - **`RUST_LOG` filters stderr, not the file.** A value such as `warn` or
   `mecfeed_serve=debug` hides the lines there. In a container, add `audit=info` to
   it, for example `mecfeed_serve=debug,audit=info`.
-- **If the disk fills up,** feeds are still served and log lines are lost. If the
-  file cannot be opened at startup, the server does not start.
+- **Size.** One address can write at most 60 lines a minute, roughly 30 to 40 MB a
+  day. Many hostile addresses in `--allow-cidr` can write that much each. Rotation
+  runs daily, and `maxsize 100M` only counts when logrotate runs. To check the
+  size every hour, run `systemctl edit logrotate.timer` and add:
+
+  ```ini
+  [Timer]
+  OnCalendar=
+  OnCalendar=hourly
+  ```
+- **If the disk fills up,** feeds are still served and lines are missing from the
+  file without a warning. The journal still gets them. If the file cannot be
+  opened at startup, the server does not start.
 - **An existing install** needs the new unit (`MECFEEDMCP_FORCE_UNIT=1`) to get
-  the file. Until then the lines go to the journal only.
+  the file. Until then the lines go to the journal only. That flag also replaces
+  edited logrotate fragments.
 
 ## Tokens and audit
 
