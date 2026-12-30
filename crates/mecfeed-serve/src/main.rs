@@ -96,7 +96,8 @@ struct Args {
     generate_basic_password: bool,
 
     /// Requests per minute from one client address (an IPv4 address or IPv6 /64),
-    /// and also the burst. Raise it for sites with many firewalls behind one address.
+    /// and also the burst. New connections have a separate budget of the same size.
+    /// Raise it for sites with many firewalls behind one address.
     #[arg(long, value_name = "N", default_value_t = ServeLimits::default().requests_per_minute)]
     requests_per_minute: NonZeroU32,
 

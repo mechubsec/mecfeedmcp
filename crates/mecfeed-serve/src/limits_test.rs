@@ -323,6 +323,26 @@ async fn the_total_cap_drops_the_next_connection_and_frees_on_close() {
 }
 
 #[tokio::test]
+async fn a_reconnecting_client_is_dropped_before_tls_once_its_budget_is_spent() {
+    let server = start(ServeLimits {
+        requests_per_minute: NonZeroU32::new(2).expect("rate"),
+        ..ServeLimits::default()
+    })
+    .await;
+    for _ in 0..2 {
+        drop(server.tls(NEAR).await.expect("within the budget"));
+    }
+    server.wait_for_open(0).await;
+    // Nothing is sent: a server that waited for a ClientHello would stay open.
+    let mut third = server.tcp(NEAR).await;
+    let waiting = Instant::now();
+    assert!(read_until_closed(&mut third).await.is_empty());
+    assert!(waiting.elapsed() < Duration::from_secs(5), "waited for TLS");
+    assert_eq!(server.gate.open_connections(), 0);
+    server.tls(FAR).await.expect("another address");
+}
+
+#[tokio::test]
 async fn a_failed_handshake_frees_its_slot() {
     let server = start(ServeLimits {
         connections_total: 1,
@@ -524,4 +544,60 @@ fn the_bucket_map_evicts_the_least_recently_used_at_its_cap() {
     assert_eq!(gate.bucket_count(), MAP_CAPACITY);
     assert!(gate.check_rate(numbered(0), at(newcomer)).is_err());
     assert_eq!(gate.check_rate(numbered(1), at(newcomer)), Ok(()));
+}
+
+/// A gate admitting 192.0.2.0/24 with `connections` new connections a minute.
+fn admitting(connections: u32) -> Arc<Gate> {
+    Gate::new(
+        vec!["192.0.2.0/24".parse().expect("prefix")],
+        ServeLimits {
+            connections_per_address: 2,
+            requests_per_minute: NonZeroU32::new(connections).expect("rate"),
+            ..ServeLimits::default()
+        },
+    )
+}
+
+#[test]
+fn new_connections_are_limited_per_address_and_refill() {
+    let gate = admitting(2);
+    let start = Instant::now();
+    let (peer, other) = (
+        SocketAddr::from(([192, 0, 2, 1], 1)),
+        SocketAddr::from(([192, 0, 2, 2], 1)),
+    );
+    for _ in 0..2 {
+        drop(gate.admit(peer, start).expect("within the budget"));
+    }
+    assert_eq!(gate.admit(peer, start).err(), Some("connection-rate"));
+    assert_eq!(gate.open_connections(), 0);
+    assert!(gate.admit(other, start).is_ok());
+    // One token every 30 s.
+    let refilled = start + Duration::from_secs(31);
+    assert!(gate.admit(peer, refilled).is_ok());
+    assert_eq!(gate.admit(peer, refilled).err(), Some("connection-rate"));
+}
+
+#[test]
+fn a_connection_refused_by_a_cap_costs_no_budget() {
+    let gate = admitting(3);
+    let (peer, start) = (SocketAddr::from(([192, 0, 2, 1], 1)), Instant::now());
+    let first = gate.admit(peer, start).expect("first");
+    let _second = gate.admit(peer, start).expect("second");
+    for _ in 0..5 {
+        let refused = gate.admit(peer, start).err();
+        assert_eq!(refused, Some("connections-per-address"));
+    }
+    drop(first);
+    assert!(gate.admit(peer, start).is_ok());
+}
+
+#[test]
+fn connections_and_requests_have_separate_budgets() {
+    let gate = admitting(1);
+    let (peer, start) = (SocketAddr::from(([192, 0, 2, 1], 1)), Instant::now());
+    assert!(gate.admit(peer, start).is_ok());
+    assert_eq!(gate.admit(peer, start).err(), Some("connection-rate"));
+    assert_eq!(gate.check_rate(peer.ip(), start), Ok(()));
+    assert!(gate.check_rate(peer.ip(), start).is_err());
 }

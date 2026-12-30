@@ -48,7 +48,8 @@ pub(crate) struct ServeLimits {
     pub(crate) progress_window: Duration,
     /// Bytes the kernel must accept in each window.
     pub(crate) progress_bytes: u64,
-    /// Requests per minute from one address, which is also the burst.
+    /// Requests per minute from one address, which is also the burst. New connections
+    /// have a separate budget of the same size.
     pub(crate) requests_per_minute: NonZeroU32,
 }
 
@@ -105,6 +106,7 @@ pub(crate) struct Gate {
     open: Mutex<HashMap<IpAddr, usize>>,
     noted: Mutex<HashMap<(IpAddr, &'static str), Instant>>,
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
+    connection_buckets: Mutex<HashMap<IpAddr, Bucket>>,
 }
 
 impl Gate {
@@ -116,6 +118,7 @@ impl Gate {
             open: Mutex::default(),
             noted: Mutex::default(),
             buckets: Mutex::default(),
+            connection_buckets: Mutex::default(),
         })
     }
 
@@ -128,8 +131,13 @@ impl Gate {
     ///
     /// # Errors
     ///
-    /// Returns the denial reason when the peer is outside the allowlist or a cap is full.
-    pub(crate) fn admit(self: &Arc<Self>, peer: SocketAddr) -> Result<Slot, &'static str> {
+    /// Returns the denial reason when the peer is outside the allowlist, a cap is full, or the
+    /// address has opened too many connections in the last minute.
+    pub(crate) fn admit(
+        self: &Arc<Self>,
+        peer: SocketAddr,
+        now: Instant,
+    ) -> Result<Slot, &'static str> {
         if !self.allows(peer.ip()) {
             return Err("cidr");
         }
@@ -141,6 +149,10 @@ impl Gate {
         }
         if open.values().sum::<usize>() >= self.limits.connections_total {
             return Err("connections-total");
+        }
+        // Last, so a connection a cap refuses costs no budget.
+        if self.spend(&self.connection_buckets, key, now).is_err() {
+            return Err("connection-rate");
         }
         open.insert(key, held + 1);
         Ok(Slot {
@@ -178,10 +190,19 @@ impl Gate {
     ///
     /// Returns the whole seconds until the next request is allowed, at least 1.
     pub(crate) fn check_rate(&self, address: IpAddr, now: Instant) -> Result<(), u64> {
-        let key = address_key(address);
+        self.spend(&self.buckets, address_key(address), now)
+    }
+
+    /// Spend one token from `key`'s bucket in `buckets`, or return the seconds until one is free.
+    fn spend(
+        &self,
+        buckets: &Mutex<HashMap<IpAddr, Bucket>>,
+        key: IpAddr,
+        now: Instant,
+    ) -> Result<(), u64> {
         let burst = f64::from(self.limits.requests_per_minute.get());
         let per_second = burst / 60.0;
-        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        let mut buckets = buckets.lock().unwrap_or_else(PoisonError::into_inner);
         make_room(&mut buckets, &key, |bucket| bucket.updated);
         let bucket = buckets.entry(key).or_insert(Bucket {
             tokens: burst,
@@ -264,7 +285,7 @@ impl<S> Accept<TcpStream, S> for LimitAcceptor {
 
     fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
         let admitted = stream.peer_addr().and_then(|peer| {
-            let slot = self.gate.admit(peer).map_err(|reason| {
+            let slot = self.gate.admit(peer, Instant::now()).map_err(|reason| {
                 self.gate.note(peer.ip(), reason);
                 io::Error::new(io::ErrorKind::ConnectionRefused, reason)
             })?;
