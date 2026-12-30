@@ -69,11 +69,10 @@ tag=$(gh release view --repo mechubsec/mecfeedmcp --json tagName --jq .tagName)
 # tag=$(curl -fsSL https://api.github.com/repos/mechubsec/mecfeedmcp/releases/latest \
 #   | sed -n 's/.*"tag_name": *"\([^"]*\)".*/\1/p')
 version=${tag#v}
-curl -fsSL "https://raw.githubusercontent.com/mechubsec/mecfeedmcp/$tag/README.md" | head -5
+curl -fsSL "https://raw.githubusercontent.com/mechubsec/mecfeedmcp/$tag/README.md" | grep -iE 'under construction|not usable'
 ```
 
-If those first lines still say "Under construction" or "not usable", stop and
-tell the user.
+If that prints anything, the release is not usable: stop and tell the user.
 
 Download only that tag's tarball assets into a new, empty directory and verify
 them. The checksum proves the download is intact; the signature proves it came
@@ -167,7 +166,8 @@ Ask once, with a recommended default for each:
 1. **Deployment.**
    - *Local stdio* for one user, MCP server only: no token, no listening
      port. Stdio carries no caller context, so token scopes do not apply to
-     it. Publishing to firewalls still needs `mecfeed-serve` somewhere.
+     it. Only the read tools work over stdio: planning and publishing need HTTP and a
+     token, and firewalls need `mecfeed-serve`.
    - *HTTP service in Docker* (`--transport streamable-http`), MCP server and
      feed server as two containers sharing one snapshot directory.
    - *HTTP service in a Debian 13 LXC* (the package, both binaries).

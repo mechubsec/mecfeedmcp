@@ -1,6 +1,3 @@
-> [!WARNING]
-> 🚧 **Under construction — not usable.** The MCP server can read MISP and publish an approved snapshot. `mecfeed-serve` serves verified snapshots; auth, abuse limits, and the security review are not done. Do not deploy it.
-
 <p align="center"><img src="docs/assets/mechub-mark.svg" width="64" alt="mechub mark"></p>
 
 <p align="center">
@@ -12,75 +9,106 @@
 
 <h1 align="center">mecfeedmcp</h1>
 
-<p align="center">a mechub project — governed threat-intel → firewall feeds: propose, validate, approve, publish — firewalls pull, nothing is committed per indicator</p>
+<p align="center">
+  <a href="https://github.com/mechubsec/mecfeedmcp/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mechubsec/mecfeedmcp/actions/workflows/ci.yml/badge.svg"></a>
+  <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-393834.svg"></a>
+</p>
 
-> **Unofficial / community project.** This is an independent community project and does not claim affiliation with or endorsement by Palo Alto Networks, Juniper Networks, Fortinet, Deciso (OPNsense), MISP, Filigran (OpenCTI) or any other vendor. Product names and trademarks are used only to identify the systems with which the software interoperates.
+An MCP server for threat-intel block feeds: an agent proposes indicators, deterministic checks filter them, a human approves, and firewalls pull the published list over HTTPS. **Under construction, not usable in production:** there is no release, abuse limits and the security review are not done, so do not deploy it. Its status is [planned](https://github.com/mechubsec/mecmcp/blob/main/docs/reference.md#servers-built-on-mecmcp).
+
+## How to install
+
+### Manual
+
+There is no release or image to download, so you build from the current source, to try it on one computer only. You need Linux, git, Rust 1.89 or newer and a C compiler.
+
+```bash
+cargo install --locked --git https://github.com/mechubsec/mecfeedmcp mecfeedmcp mecfeed-serve
+mecfeedmcp --version
+mecfeed-serve --version
+```
+
+### With an AI agent
+
+Paste this into your AI coding agent:
+
+```text
+Install mecfeedmcp from https://github.com/mechubsec/mecfeedmcp on this computer for a local trial.
+It has no release and is not ready for production; tell me that first.
+It needs Linux, git, Rust 1.89 or newer and a C compiler. Ask me before you install any of these.
+Run "cargo install --locked --git https://github.com/mechubsec/mecfeedmcp mecfeedmcp mecfeed-serve",
+then check it with "mecfeedmcp --version" and "mecfeed-serve --version".
+Never ask me to paste a password, token or private key, and never turn off TLS checks.
+Stop and get my approval before you start a server, connect to MISP or a firewall,
+or plan, approve, publish or roll back a feed.
+```
+
+## How to use
+
+A local trial, in an empty directory. It also needs `openssl` and `curl`.
+
+```bash
+umask 077
+mkdir snapshots
+cat > feed.json <<EOF
+{"version": 1, "tenant": "lab",
+ "changeset_state_file": "$PWD/changeset-state.json",
+ "snapshot_dir": "$PWD/snapshots"}
+EOF
+mecfeedmcp --snapshot-signing-key-file "$PWD/signing.key" --init-snapshot-signing-key > signing.pub
+mecfeedmcp -f feed.json token add --tokens-file "$PWD/tokens.json" --name planner --devices '*' \
+  --tools get_feed_change,plan_feed_change,apply_feed_change,rollback_feed --actor-type agent > planner.token
+mecfeedmcp -f feed.json token add --tokens-file "$PWD/tokens.json" --name approver --devices '*' \
+  --tools get_feed_change,approve_feed_change --actor-type human > approver.token
+```
+
+Start the MCP server, then give an MCP client the address `http://127.0.0.1:30040/mcp` and one of the tokens as its bearer token:
+
+```bash
+mecfeedmcp -f feed.json -t streamable-http -p 30040 --tokens-file "$PWD/tokens.json" \
+  --snapshot-signing-key-file "$PWD/signing.key"
+```
+
+In a second terminal in the same directory, make a test certificate and one feed client, then start the feed server:
+
+```bash
+umask 077
+openssl req -x509 -newkey rsa:2048 -nodes -days 1 -subj /CN=localhost \
+  -addext subjectAltName=DNS:localhost -addext basicConstraints=critical,CA:FALSE \
+  -keyout tls.key -out tls.crt
+mecfeed-serve --generate-basic-password > lab.password 2> lab.hash
+printf '{"version":1,"clients":[{"name":"lab","basic_sha256":"%s","feeds":["panos-edl/address"]}]}\n' \
+  "$(cut -d' ' -f2 lab.hash)" > clients.json
+mecfeed-serve --tls-cert tls.crt --tls-key tls.key --feed-config feed.json --snapshot-dir snapshots \
+  --trusted-snapshot-key signing.pub --clients-file clients.json
+```
+
+The planner calls `plan_feed_change`, the approver reads `get_feed_change` and calls `approve_feed_change`, then the planner calls `apply_feed_change`. A third terminal in that directory can now pull the feed. Type the password from `lab.password` when curl asks:
+
+```bash
+curl --cacert tls.crt -u lab https://localhost:8443/feeds/panos-edl/address
+```
+
+| Tool | What it does |
+|------|--------------|
+| `get_feed`, `get_feed_history` | Read published versions |
+| `list_indicators`, `search_indicators` | Read indicators from MISP, if `feed.json` names one |
+| `plan_feed_change` | Check new entries and store the change; publishes nothing |
+| `get_feed_change` | Show the approver what would change |
+| `approve_feed_change` | Approve it; needs a human token other than the planner's |
+| `apply_feed_change` | Publish the approved change |
+| `rollback_feed` | Plan a republish of an earlier version, approved and applied the same way |
+
+A change adds entries to the current feed. Private and reserved addresses, including documentation ranges such as `192.0.2.0/24`, are refused. Over stdio (the default transport) only the read tools work, because publishing needs a token.
+
+The [reference](docs/reference.md) covers the feed configuration, feed formats, admission rules and security design. [Operations](docs/operations.md) covers containers, key rotation and firewall client setup.
+
+## Version history
+
+Versions and the features added in each one are in [CHANGELOG.md](CHANGELOG.md).
 
 ---
 
-## What it will do
+> **Unofficial / community project.** This is an independent project. It is not affiliated with, endorsed by, sponsored by or supported by Palo Alto Networks, Hewlett Packard Enterprise, Juniper Networks, Fortinet, Deciso (OPNsense) or MISP. Product names and trademarks belong to their owners and are used only to say what this software works with. For product support and licensing, contact the vendor.
 
-"Block this indicator on every firewall" is the canonical SOC containment action. Today it is manual, or a SOAR playbook with no deterministic guardrails. `mecfeedmcp` makes it a governed change:
-
-1. **Read** indicators (IPs, CIDRs, domains) from threat-intel sources — MISP first, OpenCTI later — read-only.
-2. **Propose** a feed change as a [`mecmcp`](https://github.com/mechubsec/mecmcp) change set. The model proposes; deterministic validators decide.
-3. **Validate** before any human sees it: reject private/reserved ranges, the operator's own prefixes and an allowlist (CDNs, resolvers, partners); require an expiry on every entry; cap entries per change; dedupe against the live feed.
-4. **Approve** the exact digest — a human, and a second human for production.
-5. **Publish** a new immutable, versioned feed. Firewalls already configured to pull it pick it up on their next refresh — no config commit per indicator. **Rollback** = re-publish the previous version; entries also expire on their own.
-
-## Components (all in this repo)
-
-| Component | Role |
-|---|---|
-| `mecfeedmcp-core` | Indicator model, validators, allowlist, TTL/expiry, versioning, rollback, per-vendor feed renderers. Pure logic, no I/O. |
-| `mecfeedmcp` | The MCP server (stdio and HTTP via mecmcp): source readers, change-set lifecycle (plan → approve → apply = publish), audit, redaction. The only component that can change a feed. |
-| `mecfeed-serve` | The feed web server firewalls pull from. Separate binary and container. Serves published snapshots **read-only**; has no write API and no knowledge of approvals. |
-
-### Feed formats (rendered from one source of truth)
-
-PAN-OS External Dynamic Lists · Junos SRX dynamic-address / SecIntel feeds · FortiGate external threat feeds · OPNsense URL-table aliases. Each format is one document per indicator kind (address, prefix, domain). Junos has no domain document. Each firewall subscribes once (a one-time config change made through its own mechub MCP server); after that only the feed content changes.
-
-## Security design for `mecfeed-serve`
-
-The feed server is on the enforcement path of every subscribed firewall, so it is built to be small, boring and hard to misuse:
-
-- **Rust end to end**: `hyper`/`axum` with **rustls** (no OpenSSL), `#![forbid(unsafe_code)]`, minimal dependency tree, `cargo-deny` and `cargo-audit` gated.
-- **Read-only by construction**: GET/HEAD only on a fixed route set; no directory listing, no uploads, no admin endpoints. It reads signed, versioned snapshots that `mecfeedmcp` writes atomically to a shared directory; it never writes.
-- **TLS only**, modern ciphers; optional **mTLS** and/or per-feed credentials (HTTP Basic for firewalls that support it) and a **client IP/CIDR allowlist**.
-- **Integrity**: every snapshot carries a digest-signed manifest; the server refuses to serve a snapshot whose manifest does not verify. `ETag`/`If-None-Match` so firewalls fetch only on change.
-- **Abuse limits**: request size/time limits, per-client rate limits, structured access log feeding the mecmcp audit pipeline.
-- **mecmcp image rules** ([DOCKER-STANDARD](https://github.com/mechubsec/mecmcp/blob/main/docs/DOCKER-STANDARD.md), [PACKAGING](https://github.com/mechubsec/mecmcp/blob/main/docs/PACKAGING.md)): distroless `base-nossl-debian13:nonroot` (plus `libgcc_s.so.1`), uid/gid **65532**, no shell, read-only root filesystem, `cap_drop: ALL`, linux/amd64 + linux/arm64, cosign-signed and SBOM-attested images published on signed tags to GHCR and Docker Hub, plus the signed Debian 13 LXC tarball.
-
-## What stays out of this repo
-
-Only what is strictly necessary lives elsewhere:
-
-| Repo | Change |
-|---|---|
-| [`mecmcp`](https://github.com/mechubsec/mecmcp) | None planned — `mecmcp-changeset`, auth, audit and redaction are reused as-is. Upstream changes only if a concrete gap appears. |
-| [`rustpanosmcp`](https://github.com/mechubsec/rustpanosmcp), [`rustjunosmcp`](https://github.com/mechubsec/rustjunosmcp), [`rustfortimcp`](https://github.com/mechubsec/rustfortimcp), [`rustopnsmcp`](https://github.com/mechubsec/rustopnsmcp) | A **read-only feed-status tool** (subscribed? which version did the firewall last pull? entry count?) and docs for the one-time subscription. No new write power. |
-| mechub console (planned) | Operator UI: feed history, what was blocked and why, expiring entries, lagging firewalls — and proposing, approving and applying feed changes **through mecfeedmcp's own change-set flow** (lab-mode or two-person approval as the server enforces). It never bypasses the server's approval. |
-
-## Install with your agent
-
-> Not usable yet: there is no release, and the guide below stops when it finds
-> none. This is here so it ships with the first usable release.
-
-Paste this into Claude Code, Codex, Hermes or another coding agent. It follows
-[guides/agent-install.md](guides/agent-install.md) from the latest release tag,
-verifies the release, and asks before it runs anything:
-
-```text
-Install mecfeedmcp from https://github.com/mechubsec/mecfeedmcp by following guides/agent-install.md in its latest release tag. Verify the release before installing, ask me where to run it, which feed sources and firewalls it can reach and what access it gets, and show me every command before you run it.
-```
-
-The agent never needs a secret in chat: you write the feed config, the MISP
-API-key file, the TLS key and the token files yourself.
-
-## Status
-
-**Under construction — not usable.** P0 (workspace, CI, and release pipeline, [#1](https://github.com/mechubsec/mecfeedmcp/issues/1)) is on `main`. `mecfeedmcp-core` admits indicators, versions snapshots, and renders feed documents ([#2](https://github.com/mechubsec/mecfeedmcp/issues/2)). The MCP server plans, approves, and publishes a snapshot, and can list and search MISP indicators ([#3](https://github.com/mechubsec/mecfeedmcp/issues/3)). The approver reads `get_feed_change` before approving, and each plan, approval, waiver, publish, and rollback writes an audit event. `mecfeed-serve` serves verified snapshots; auth, abuse limits, and the security review are not done, so do not deploy it. Scope history: [mecmcp#424](https://github.com/mechubsec/mecmcp/issues/424). Work is tracked in this repo's issues.
-
-## License
-
-Licensed under [MIT](LICENSE).
+<p align="center"><sub>a mechub project · <a href="https://github.com/mechubsec">github.com/mechubsec</a></sub></p>
