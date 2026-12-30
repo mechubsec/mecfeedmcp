@@ -10,6 +10,7 @@
 <h1 align="center">mecfeedmcp</h1>
 
 <p align="center">
+  <a href="CHANGELOG.md"><img alt="mecfeedmcp version" src="https://img.shields.io/badge/mecfeedmcp-unreleased-BA3909"></a>
   <a href="https://github.com/mechubsec/mecfeedmcp/actions/workflows/ci.yml"><img alt="CI" src="https://github.com/mechubsec/mecfeedmcp/actions/workflows/ci.yml/badge.svg"></a>
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-393834.svg"></a>
 </p>
