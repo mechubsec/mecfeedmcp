@@ -689,6 +689,8 @@ async fn feed(
         )
             .into_response();
     }
+    // Stated, so HEAD announces the length GET sends.
+    let length = HeaderValue::from(body.len());
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
@@ -701,6 +703,7 @@ async fn feed(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; charset=utf-8"),
             ),
+            (header::CONTENT_LENGTH, length),
             (header::ETAG, etag_value),
             cache_control,
         ],
@@ -2222,6 +2225,17 @@ mod tests {
         client: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
         authorization: Option<String>,
     ) -> std::io::Result<String> {
+        tls_request("GET", addr, pki, client, authorization).await
+    }
+
+    /// Ask for the panos-edl address feed over TLS; returns the raw response.
+    async fn tls_request(
+        method: &str,
+        addr: SocketAddr,
+        pki: &Pki,
+        client: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+        authorization: Option<String>,
+    ) -> std::io::Result<String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(pki.ca.der().clone()).expect("root");
         let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
@@ -2240,8 +2254,8 @@ mod tests {
         let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
             .connect(ServerName::try_from("localhost").expect("name"), tcp)
             .await?;
-        let mut request = String::from(
-            "GET /feeds/panos-edl/address HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n",
+        let mut request = format!(
+            "{method} /feeds/panos-edl/address HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
         );
         if let Some(value) = authorization {
             request.push_str(&format!("Authorization: {value}\r\n"));
@@ -2318,5 +2332,35 @@ mod tests {
             .await
             .expect("response");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn head_and_get_send_the_same_length() {
+        let dir = one_version_dir();
+        let pki = Pki::new();
+        let (pinned, _, _, _) = pki.leaf("vsrx-ci", ExtendedKeyUsagePurpose::ClientAuth);
+        let addr = start_tls(dir.path(), &pki, &tls_clients(&pinned)).await;
+        let mut lengths = Vec::new();
+        for method in ["GET", "HEAD"] {
+            let response = tls_request(
+                method,
+                addr,
+                &pki,
+                None,
+                Some(basic_header("panosvm", "pw")),
+            )
+            .await
+            .expect("response");
+            let (head, body) = response.split_once("\r\n\r\n").expect("head and body");
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert_eq!(body.is_empty(), method == "HEAD", "{method}: {body}");
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .expect("content-length")
+                .to_string();
+            lengths.push(length);
+        }
+        assert_eq!(lengths, ["16", "16"]);
     }
 }
