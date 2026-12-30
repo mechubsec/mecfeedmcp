@@ -37,6 +37,8 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const NOTE_INTERVAL: Duration = Duration::from_secs(60);
 /// Most entries kept in each per-address map.
 const MAP_CAPACITY: usize = 4096;
+/// Most address-and-reason lines in one minute.
+const NOTED_CAPACITY: usize = 256;
 
 /// The listener's limits. Tests pass short values.
 #[derive(Clone, Copy, Debug)]
@@ -110,6 +112,8 @@ pub(crate) struct Gate {
     pub(crate) limits: ServeLimits,
     open: Mutex<HashMap<IpAddr, usize>>,
     noted: Mutex<HashMap<(IpAddr, &'static str), Instant>>,
+    /// When the line saying that no more refusals are logged was last written.
+    overflow_noted: Mutex<Option<Instant>>,
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
     connection_buckets: Mutex<HashMap<IpAddr, Bucket>>,
 }
@@ -122,6 +126,7 @@ impl Gate {
             limits,
             open: Mutex::default(),
             noted: Mutex::default(),
+            overflow_noted: Mutex::default(),
             buckets: Mutex::default(),
             connection_buckets: Mutex::default(),
         })
@@ -166,12 +171,13 @@ impl Gate {
         })
     }
 
-    /// Log a refused or closed connection, at most once per address and reason per minute.
+    /// Log a refused or closed connection, at most once per address and reason per minute,
+    /// and at most `NOTED_CAPACITY` such lines a minute.
     pub(crate) fn note(&self, address: IpAddr, reason: &'static str) {
         self.note_at(address, reason, Instant::now());
     }
 
-    /// [`Gate::note`] at a given time; `true` when a line was logged.
+    /// [`Gate::note`] at a given time; `true` when this address and reason got its line.
     fn note_at(&self, address: IpAddr, reason: &'static str, now: Instant) -> bool {
         let key = (address_key(address), reason);
         let mut noted = self.noted.lock().unwrap_or_else(PoisonError::into_inner);
@@ -181,7 +187,14 @@ impl Gate {
         {
             return false;
         }
-        make_room(&mut noted, &key, |last| *last);
+        if noted.len() >= NOTED_CAPACITY && !noted.contains_key(&key) {
+            noted.retain(|_, last| now.saturating_duration_since(*last) < NOTE_INTERVAL);
+            if noted.len() >= NOTED_CAPACITY {
+                drop(noted);
+                self.note_overflow(now);
+                return false;
+            }
+        }
         noted.insert(key, now);
         drop(noted);
         // A stall is not a refusal: the client had already been let in.
@@ -204,6 +217,30 @@ impl Gate {
             "{message}"
         );
         true
+    }
+
+    /// Say once per interval that further refusals are not logged.
+    fn note_overflow(&self, now: Instant) {
+        let mut last = self
+            .overflow_noted
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner);
+        if last.is_some_and(|last| now.saturating_duration_since(last) < NOTE_INTERVAL) {
+            return;
+        }
+        *last = Some(now);
+        tracing::warn!(
+            target: "audit",
+            caller = %"",
+            identity_mechanism = %"none",
+            tool = %TOOL,
+            action = %ACTION,
+            authorization = %"denied",
+            result = %"denied",
+            reason = %"log-limit",
+            client_ip = %"",
+            "further refusals are not logged this minute"
+        );
     }
 
     /// Spend one request from the address's bucket.

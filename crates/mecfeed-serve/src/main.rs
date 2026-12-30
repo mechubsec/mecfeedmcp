@@ -297,7 +297,7 @@ async fn main() -> Result<()> {
                 match sink.reopen() {
                     Ok(()) => tracing::info!("audit log reopened"),
                     Err(error) => tracing::error!(
-                        %error,
+                        error = %log_text(error),
                         path = %sink.path().display(),
                         "audit log reopen failed; still writing to the old file"
                     ),
@@ -309,7 +309,7 @@ async fn main() -> Result<()> {
                     tracing::info!("listener TLS certificate reloaded");
                 }
                 Err(error) => tracing::error!(
-                    error = %format!("{error:#}"),
+                    error = %log_text(format_args!("{error:#}")),
                     "listener TLS reload failed; keeping the previous certificate"
                 ),
             }
@@ -533,6 +533,11 @@ fn unavailable(reason: &'static str) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, Extension(Reason(reason))).into_response()
 }
 
+/// Error text for one log line: control characters escaped, at most 512 characters.
+fn log_text(error: impl std::fmt::Display) -> String {
+    error.to_string().escape_debug().take(512).collect()
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes
@@ -641,7 +646,8 @@ async fn feed(
     let loaded = match verified(&app).await {
         Ok(loaded) => loaded,
         Err(error) => {
-            tracing::error!(error = %format!("{error:#}"), "snapshot set does not verify");
+            let error = log_text(format_args!("{error:#}"));
+            tracing::error!(%error, "snapshot set does not verify");
             return unavailable("not-verified");
         }
     };
@@ -667,7 +673,7 @@ async fn feed(
     let body = match render_feed(format, kind, &live, loaded.versions.policy(), now) {
         Ok(body) => body,
         Err(error) => {
-            tracing::error!(%error, "feed does not render");
+            tracing::error!(error = %log_text(error), "feed does not render");
             return unavailable("render");
         }
     };
@@ -2362,5 +2368,25 @@ mod tests {
             lengths.push(length);
         }
         assert_eq!(lengths, ["16", "16"]);
+    }
+
+    #[test]
+    fn a_refused_snapshot_writes_one_bounded_error_line() {
+        let dir = one_version_dir();
+        let path = dir.path().join("versions/1/snapshot.json");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let kind = format!(r#""kind":"two\nlines{}""#, "x".repeat(4000));
+        let changed = text.replacen(r#""kind":"ip""#, &kind, 1);
+        assert_ne!(changed, text);
+        std::fs::write(&path, changed).expect("write");
+        let app = app(dir.path());
+        let logs = captured(async {
+            assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        });
+        let lines: Vec<&str> = logs.lines().collect();
+        assert_eq!(lines.len(), 2, "{logs}");
+        assert!(lines[0].contains("does not verify"), "{logs}");
+        assert!(lines[0].contains("two\\nlines"), "{logs}");
+        assert!(lines[0].len() < 700, "{}", lines[0].len());
     }
 }

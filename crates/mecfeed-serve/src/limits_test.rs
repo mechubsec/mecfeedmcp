@@ -1,5 +1,6 @@
 use super::{
-    Gate, MAP_CAPACITY, NOTE_INTERVAL, SEND_BUFFER_BYTES, ServeLimits, address_key, listen, serve,
+    Gate, MAP_CAPACITY, NOTE_INTERVAL, NOTED_CAPACITY, SEND_BUFFER_BYTES, ServeLimits, address_key,
+    listen, serve,
 };
 use axum::{Router, middleware, routing::get};
 use axum_server::{Handle, tls_rustls::RustlsConfig};
@@ -468,19 +469,59 @@ fn note_logs_once_per_minute_per_address_and_reason() {
 }
 
 #[test]
-fn the_note_map_never_exceeds_its_cap() {
+fn a_minute_takes_a_fixed_number_of_refusal_lines_and_one_summary() {
     let gate = Gate::new(Vec::new(), ServeLimits::default());
-    let start = Instant::now();
-    let numbered = |number: usize| IpAddr::from(Ipv4Addr::from(number as u32));
-    for number in 0..MAP_CAPACITY + 10 {
-        let at = start + Duration::from_micros(number as u64);
-        assert!(gate.note_at(numbered(number), "cidr", at));
-        assert!(gate.noted_len() <= MAP_CAPACITY);
+    let base = Instant::now();
+    let numbered = |number: usize| IpAddr::V4(Ipv4Addr::from(number as u32));
+    let lines = |work: &dyn Fn()| {
+        mecmcp_audit::testutil::run_with_capture(work)
+            .lines()
+            .map(str::to_string)
+            .collect::<Vec<_>>()
+    };
+    let full = lines(&|| {
+        for number in 0..NOTED_CAPACITY {
+            assert!(gate.note_at(numbered(number), "cidr", base));
+        }
+    });
+    assert_eq!(full.len(), NOTED_CAPACITY);
+    let over = lines(&|| {
+        for number in NOTED_CAPACITY..NOTED_CAPACITY + 10 {
+            assert!(!gate.note_at(numbered(number), "cidr", base));
+        }
+        assert!(gate.noted_len() <= NOTED_CAPACITY);
+    });
+    assert_eq!(over.len(), 1, "{over:?}");
+    assert!(over[0].contains("WARN"), "{over:?}");
+    for field in [" reason=log-limit ", " client_ip= ", " result=denied "] {
+        assert!(format!("{} ", over[0]).contains(field), "{over:?}");
     }
-    let later = start + Duration::from_secs(1);
-    // The oldest was evicted, so it logs again; the newest is still remembered.
-    assert!(gate.note_at(numbered(0), "cidr", later));
-    assert!(!gate.note_at(numbered(MAP_CAPACITY + 9), "cidr", later));
+    // Silence until the minute is over.
+    let almost = base + NOTE_INTERVAL - Duration::from_secs(1);
+    assert!(
+        lines(&|| {
+            assert!(!gate.note_at(numbered(9999), "cidr", almost));
+        })
+        .is_empty()
+    );
+    assert!(gate.note_at(numbered(9999), "cidr", base + NOTE_INTERVAL));
+}
+
+#[test]
+fn a_noted_address_keeps_its_own_interval_when_the_minute_is_full() {
+    let gate = Gate::new(Vec::new(), ServeLimits::default());
+    let base = Instant::now();
+    let numbered = |number: usize| IpAddr::V4(Ipv4Addr::from(number as u32));
+    assert!(gate.note_at(numbered(0), "cidr", base));
+    let later = base + Duration::from_secs(30);
+    for number in 1..NOTED_CAPACITY {
+        assert!(gate.note_at(numbered(number), "cidr", later));
+    }
+    assert!(!gate.note_at(numbered(0), "cidr", later));
+    assert!(gate.note_at(numbered(0), "cidr", base + NOTE_INTERVAL));
+    // The others are still young, so there is no place for a new address.
+    assert!(!gate.note_at(numbered(9999), "cidr", base + NOTE_INTERVAL));
+    assert!(gate.note_at(numbered(9999), "cidr", later + NOTE_INTERVAL));
 }
 
 fn per_minute(requests: u32) -> Arc<Gate> {
