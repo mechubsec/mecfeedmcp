@@ -16,6 +16,7 @@ The shared `mecmcp` crates are pinned — to `v0.42.0`.
 | `/var/lib/mecfeedmcp/tokens.json` | bearer-token store |
 | `/var/lib/mecfeedmcp/audit-hmac.key` | audit HMAC key (generated on first run) |
 | `/var/lib/mecfeedmcp/changeset-state.json` | change-set state |
+| `/var/lib/mecfeedmcp/changeset-state.json.published` | number and digest of the last published version |
 | `/var/lib/mecfeedmcp/snapshot-signing.key` | snapshot signing key (`0600 mecfeedmcp`, never leaves the host) |
 | `/var/lib/mecfeed-snapshots` | snapshots: written by the MCP server, read by mecfeed-serve (mecfeedmcp:mecfeed-serve, setgid 2750) |
 | `/etc/mecfeed-serve/tls.crt`, `tls.key` | feed-server TLS material |
@@ -238,7 +239,24 @@ With Docker:
 5. Publish the feed again, as above.
 
 Serve verifies once per `current` change and serves from memory. A `.sig`
-changed after that is noticed at the next publish or serve restart.
+changed after that is noticed at the next publish or serve restart. A set that
+does not verify answers 503 and is tried again after 5 seconds, or at once when
+`current` changes.
+
+Starting over or restoring a backup. The MCP server records the last version it
+published in `<changeset_state_file>.published` and does not start when the stored
+snapshots do not include it. `mecfeed-serve` answers 503 when `current` goes back
+to an earlier version or disappears; it remembers this only while it runs. To put
+back older snapshots, or none, on purpose:
+
+1. Stop both services.
+2. Put the snapshots in place, or move `current` and `versions` aside to start
+   empty.
+3. Remove `/var/lib/mecfeedmcp/changeset-state.json.published`.
+4. Start both services. The MCP server records the version it finds.
+
+A backup needs no such step when it is taken with both services stopped and holds
+the snapshots and `/var/lib/mecfeedmcp` together.
 
 ## Client authentication
 
@@ -357,8 +375,9 @@ from separate addresses (separate /64s for IPv6).
 A host outside `--allow-cidr` sees a closed connection, not a 403. Each refusal
 is in the [access log](#access-log) as `client refused` with `client_ip` and a `reason`: `cidr`,
 `connections-per-address`, `connections-total`, `connection-rate` or `rate`. The
-log has at most one line per address and reason each minute, for up to 4096
-addresses. A stalled download is logged the same way, as `download closed` with the
+log has at most one line per address and reason each minute, and at most 256 such
+lines a minute in total. After that, one line with the reason `log-limit` says that
+further refusals are not logged for now. A stalled download is logged the same way, as `download closed` with the
 reason `download-stalled`. Connections closed for being idle are not logged.
 
 ## Access log

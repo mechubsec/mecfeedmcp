@@ -32,4 +32,7 @@
 - `mecfeed-serve` writes an access log: one audit line per answered request with the client, feed, result and snapshot version served. New flags `--audit-log-file` and `--audit-format`; the packaged unit writes `/var/lib/mecfeed-serve/audit.jsonl`. Logs go to stderr instead of stdout, and the `feed request denied` line is gone. See `docs/operations.md`, "Access log".
 - The installer sets up daily rotation for both audit logs. Until now the package did not include it, so the MCP server's `audit.jsonl` grew until an operator set it up.
 - A fuzz target for the `mecfeed-serve` request path (`fuzz/`); `cargo test` replays its seeds.
+- The MCP server records the last version it published (`<changeset_state_file>.published`) and does not start when the stored snapshots do not include it; `mecfeed-serve` answers 503 when `current` goes back while it runs. See docs/operations.md, "Starting over or restoring a backup".
+- Stored snapshot files have a size limit: 64 MiB for `snapshot.json`.
+- `mecfeed-serve` retries a snapshot set that does not verify every 5 seconds at most, writes at most 256 refusal lines a minute, escapes and shortens error text in its log, and sends the real `Content-Length` on HEAD.
 - Docs: README `Install with your agent` prompt and `guides/agent-install.md`. The guide stops while the project has no usable release.
