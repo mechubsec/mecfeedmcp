@@ -1,7 +1,8 @@
 //! Fuzz harness for everything the router does with a parsed request.
 //!
-//! Each input is one request. The expected status comes from the model here,
-//! which never calls the server's own authorization or matching functions.
+//! Each input is one request. The expected status, headers, body and log line
+//! come from the model here, which never calls the server's own authorization
+//! or matching functions.
 //!
 //! Input: a flags byte (bits 0-1: peer certificate, bit 2: refused address),
 //! then `METHOD target`, then `Name: value` lines.
@@ -28,16 +29,26 @@ use sha2::{Digest, Sha256};
 use std::{
     net::SocketAddr,
     num::NonZeroU32,
-    sync::{Arc, LazyLock},
+    sync::{Arc, LazyLock, Mutex, PoisonError},
     time::{Instant, SystemTime, UNIX_EPOCH},
 };
 use tower::ServiceExt;
+use tracing::{
+    Event, Metadata, Subscriber,
+    field::{Field, Visit},
+    span,
+};
 
 const PASSWORD: &str = "fw1-password";
 const PINNED: [u8; 32] = [7; 32];
 const UNPINNED: [u8; 32] = [9; 32];
-const BASIC_FEEDS: [&str; 2] = ["panos-edl/address", "panos-edl/domain"];
-const CERT_FEEDS: [&str; 1] = ["junos-dynamic-address/prefix"];
+// Both clients list the last feed, so the certificate's precedence is visible.
+const BASIC_FEEDS: [&str; 3] = [
+    "panos-edl/address",
+    "panos-edl/domain",
+    "opnsense-url-table/address",
+];
+const CERT_FEEDS: [&str; 2] = ["junos-dynamic-address/prefix", "opnsense-url-table/address"];
 const ALLOWED_PEER: [u8; 4] = [127, 0, 0, 1];
 const REFUSED_PEER: [u8; 4] = [192, 0, 2, 1];
 const FORMATS: [&str; 4] = [
@@ -46,8 +57,9 @@ const FORMATS: [&str; 4] = [
     "fortigate-threat-feed",
     "opnsense-url-table",
 ];
-const REASONS: [&str; 9] = [
-    "",
+const KINDS: [&str; 3] = ["address", "prefix", "domain"];
+/// Words a log value may hold whatever the request says.
+const FIXED_WORDS: [&str; 16] = [
     "method",
     "cidr",
     "no-credentials",
@@ -56,6 +68,14 @@ const REASONS: [&str; 9] = [
     "cert-not-listed",
     "feed-not-allowed",
     "not-found",
+    "mecfeed-serve",
+    "client-cert",
+    "no_auth",
+    "127.0.0.1",
+    "192.0.2.1",
+    "400 Bad Request",
+    "rejecting request",
+    "axum::extract::path::FailedToDeserializePathParams",
 ];
 
 struct Harness {
@@ -252,20 +272,16 @@ fn feed_segments(path: &str) -> Option<(&str, &str)> {
     (!kind.is_empty() && !kind.contains('/')).then_some((format, kind))
 }
 
-/// Whether the first `Authorization` value is `fw1` with its password. The
-/// base64 engine accepts one encoding per byte string, so text is compared.
-fn proves_basic(headers: &HeaderMap) -> bool {
-    let Some(value) = headers
-        .get(header::AUTHORIZATION)
-        .filter(|value| value.len() <= 1024)
-        .and_then(|value| std::str::from_utf8(value.as_bytes()).ok())
-    else {
-        return false;
-    };
-    value.split_once(' ').is_some_and(|(scheme, encoded)| {
-        scheme.eq_ignore_ascii_case("basic")
-            && encoded.trim() == STANDARD.encode(format!("fw1:{PASSWORD}"))
-    })
+/// User and password of the first `Authorization` value, when it is usable Basic.
+fn basic_credentials(value: &HeaderValue) -> Option<(String, String)> {
+    let text = std::str::from_utf8(value.as_bytes()).ok()?;
+    let (scheme, encoded) = text.split_once(' ')?;
+    if text.len() > 1024 || !scheme.eq_ignore_ascii_case("basic") {
+        return None;
+    }
+    let decoded = String::from_utf8(STANDARD.decode(encoded.trim()).ok()?).ok()?;
+    let (user, password) = decoded.split_once(':')?;
+    Some((user.to_string(), password.to_string()))
 }
 
 /// The document a listed feed must serve, by its kind.
@@ -288,44 +304,109 @@ fn names_tag(headers: &HeaderMap, etag: &str) -> bool {
         .any(|tag| tag == "*" || tag == etag || tag.strip_prefix("W/") == Some(etag))
 }
 
-/// What the server must answer: the status, and the feed when it serves one.
-fn expected(input: &Input) -> (StatusCode, Option<String>) {
+/// What the server must answer and log.
+struct Expected {
+    status: StatusCode,
+    /// The feed a 200 or 304 serves.
+    served: Option<String>,
+    /// The non-UTF-8 parameter of a 400.
+    rejected: Option<&'static str>,
+    caller: &'static str,
+    mechanism: &'static str,
+    reason: &'static str,
+    feed: String,
+}
+
+impl Expected {
+    fn new(status: StatusCode, reason: &'static str) -> Self {
+        Self {
+            status,
+            served: None,
+            rejected: None,
+            caller: "",
+            mechanism: "none",
+            reason,
+            feed: "other".to_string(),
+        }
+    }
+}
+
+fn expected(input: &Input) -> Expected {
     if input.refused {
-        return (StatusCode::FORBIDDEN, None);
+        return Expected::new(StatusCode::FORBIDDEN, "cidr");
     }
     let reads = input.method == Method::GET || input.method == Method::HEAD;
     if input.uri.path() == "/healthz" {
-        let status = if reads {
-            StatusCode::OK
+        return if reads {
+            Expected::new(StatusCode::OK, "")
         } else {
-            StatusCode::METHOD_NOT_ALLOWED
+            Expected::new(StatusCode::METHOD_NOT_ALLOWED, "method")
         };
-        return (status, None);
     }
     let Some((format, kind)) = feed_segments(input.uri.path()) else {
-        return (StatusCode::NOT_FOUND, None);
+        return Expected::new(StatusCode::NOT_FOUND, "not-found");
     };
-    let (Ok(format), Ok(kind)) = (
-        String::from_utf8(percent_decode(format)),
-        String::from_utf8(percent_decode(kind)),
-    ) else {
-        return (StatusCode::BAD_REQUEST, None);
+    let Ok(format) = String::from_utf8(percent_decode(format)) else {
+        return Expected {
+            rejected: Some("format"),
+            ..Expected::new(StatusCode::BAD_REQUEST, "")
+        };
+    };
+    let Ok(kind) = String::from_utf8(percent_decode(kind)) else {
+        return Expected {
+            rejected: Some("kind"),
+            ..Expected::new(StatusCode::BAD_REQUEST, "")
+        };
     };
     let feed = format!("{format}/{kind}");
-    let by_certificate = input.certificate == Some(PINNED);
-    let by_basic = proves_basic(&input.headers);
-    let listed = (by_certificate && CERT_FEEDS.contains(&feed.as_str()))
-        || (by_basic && BASIC_FEEDS.contains(&feed.as_str()));
-    if !listed {
-        let status = if by_certificate || by_basic {
-            StatusCode::FORBIDDEN
-        } else {
-            StatusCode::UNAUTHORIZED
+    let label = if FORMATS.contains(&format.as_str()) && KINDS.contains(&kind.as_str()) {
+        feed.clone()
+    } else {
+        "other".to_string()
+    };
+    let credentials = input
+        .headers
+        .get(header::AUTHORIZATION)
+        .and_then(basic_credentials);
+    let by_certificate =
+        (input.certificate == Some(PINNED)).then_some(("srx1", "client-cert", &CERT_FEEDS[..]));
+    let by_basic = credentials
+        .as_ref()
+        .is_some_and(|(user, password)| user == "fw1" && password == PASSWORD)
+        .then_some(("fw1", "basic", &BASIC_FEEDS[..]));
+    // The certificate comes first, so it is what gets reported when both would do.
+    let identities = [by_certificate, by_basic];
+    let allowed = identities
+        .iter()
+        .flatten()
+        .find(|(_, _, feeds)| feeds.contains(&feed.as_str()));
+    let Some(&(caller, mechanism, _)) = allowed.or_else(|| identities.iter().flatten().next())
+    else {
+        // A listed name is reported even when its password is wrong.
+        let (reason, caller) = match &credentials {
+            Some((user, _)) if user == "fw1" => ("bad-password", "fw1"),
+            Some((user, _)) if user == "srx1" => ("bad-password", "srx1"),
+            Some(_) => ("unknown-user", ""),
+            None if input.certificate.is_some() => ("cert-not-listed", ""),
+            None => ("no-credentials", ""),
         };
-        return (status, None);
+        return Expected {
+            caller,
+            feed: label,
+            ..Expected::new(StatusCode::UNAUTHORIZED, reason)
+        };
+    };
+    let identified = |status, reason| Expected {
+        caller,
+        mechanism,
+        feed: label.clone(),
+        ..Expected::new(status, reason)
+    };
+    if allowed.is_none() {
+        return identified(StatusCode::FORBIDDEN, "feed-not-allowed");
     }
     if !reads {
-        return (StatusCode::METHOD_NOT_ALLOWED, None);
+        return identified(StatusCode::METHOD_NOT_ALLOWED, "method");
     }
     let etag = format!("\"sha256-{}\"", hex(&Sha256::digest(known_body(&feed))));
     let status = if names_tag(&input.headers, &etag) {
@@ -333,7 +414,10 @@ fn expected(input: &Input) -> (StatusCode, Option<String>) {
     } else {
         StatusCode::OK
     };
-    (status, Some(feed))
+    Expected {
+        served: Some(feed),
+        ..identified(status, "")
+    }
 }
 
 /// axum's body for a parameter that is not UTF-8.
@@ -341,66 +425,225 @@ fn rejection(parameter: &str) -> String {
     format!("Invalid URL: Invalid UTF-8 in `{parameter}`")
 }
 
-/// Every captured line is the one audit line, and every value on it is from a
-/// fixed set, so no request text can have reached the log.
-fn check_log(logs: &str, input: &Input, status: StatusCode, body_length: usize) {
+/// The body the answer must carry.
+fn expected_body(input: &Input, want: &Expected) -> String {
+    if input.method == Method::HEAD {
+        return String::new();
+    }
+    if let Some(parameter) = want.rejected {
+        return rejection(parameter);
+    }
+    match &want.served {
+        Some(feed) if want.status == StatusCode::OK => known_body(feed).to_string(),
+        _ => String::new(),
+    }
+}
+
+/// The length `Content-Length` and the log give. For `HEAD`, a rejection still
+/// reports its body's length.
+fn counted_length(input: &Input, want: &Expected) -> usize {
+    match want.rejected {
+        Some(parameter) => rejection(parameter).len(),
+        None => expected_body(input, want).len(),
+    }
+}
+
+/// Every header the router may answer with, by name and value. There are no others.
+fn expected_headers(input: &Input, want: &Expected) -> HeaderMap {
+    let mut headers = HeaderMap::new();
+    let mut add = |name, value: &str| {
+        headers.insert(
+            name,
+            HeaderValue::from_str(value).expect("a fixed header value"),
+        );
+    };
+    add(
+        header::CONTENT_LENGTH,
+        &counted_length(input, want).to_string(),
+    );
+    if let Some(feed) = &want.served {
+        let etag = format!("\"sha256-{}\"", hex(&Sha256::digest(known_body(feed))));
+        add(header::ETAG, &etag);
+        add(header::CACHE_CONTROL, "no-cache");
+    }
+    if want.rejected.is_some() || (want.served.is_some() && want.status == StatusCode::OK) {
+        add(header::CONTENT_TYPE, "text/plain; charset=utf-8");
+    }
+    if want.status == StatusCode::UNAUTHORIZED {
+        add(
+            header::WWW_AUTHENTICATE,
+            "Basic realm=\"mecfeed\", charset=\"UTF-8\"",
+        );
+    }
+    // Only the feed route names its methods.
+    if want.status == StatusCode::METHOD_NOT_ALLOWED && input.uri.path() != "/healthz" {
+        add(header::ALLOW, "GET, HEAD");
+    }
+    headers
+}
+
+/// The one audit line, field for field. `duration_ms` is checked apart.
+fn check_log(logs: &str, input: &Input, want: &Expected) {
     let lines: Vec<&str> = logs.lines().collect();
-    if input.uri.path() == "/healthz" && status == StatusCode::OK {
+    if input.uri.path() == "/healthz" && want.status == StatusCode::OK {
         assert!(lines.is_empty(), "healthz was logged: {logs}");
         return;
     }
     assert_eq!(lines.len(), 1, "not exactly one line: {logs:?}");
-    let (_, fields) = lines[0]
+    let (_, text) = lines[0]
         .split_once(" audit: audit ")
         .expect("an audit line");
-    let served = matches!(status, StatusCode::OK | StatusCode::NOT_MODIFIED);
+    let mut found: Vec<(&str, String)> = text
+        .split(' ')
+        .map(|field| {
+            let (key, value) = field.split_once('=').expect("key=value");
+            if key == "duration_ms" {
+                assert!(value.parse::<u64>().is_ok(), "duration_ms: {logs:?}");
+                return (key, String::new());
+            }
+            (key, value.to_string())
+        })
+        .collect();
+
+    let denied = matches!(
+        want.status,
+        StatusCode::UNAUTHORIZED | StatusCode::FORBIDDEN
+    );
+    let ok = matches!(want.status, StatusCode::OK | StatusCode::NOT_MODIFIED);
+    let authorization = if denied {
+        "denied"
+    } else if want.mechanism == "none" {
+        "no_auth"
+    } else {
+        "allowed"
+    };
+    let result = if denied {
+        "denied"
+    } else if ok {
+        "ok"
+    } else {
+        "error"
+    };
     let method = match input.method {
         Method::GET => "GET",
         Method::HEAD => "HEAD",
         _ => "other",
     };
-    let mut seen = Vec::new();
-    for field in fields.split(' ') {
-        let (key, value) = field.split_once('=').expect("key=value");
-        assert!(!seen.contains(&key), "{key} twice: {logs:?}");
-        seen.push(key);
-        let good = match key {
-            "caller" => ["", "fw1", "srx1"].contains(&value),
-            "identity_mechanism" => ["none", "basic", "client-cert"].contains(&value),
-            "tool" => value == "mecfeed-serve",
-            "action" => value == "read",
-            "authorization" => ["denied", "allowed", "no_auth"].contains(&value),
-            "result" => ["ok", "denied", "error"].contains(&value),
-            "reason" => REASONS.contains(&value),
-            "duration_ms" => value.parse::<u64>().is_ok(),
-            "client_ip" => value == peer(input).ip().to_string(),
-            "method" => value == method,
-            "feed" => {
-                value == "other"
-                    || value.split_once('/').is_some_and(|(format, kind)| {
-                        FORMATS.contains(&format) && ["address", "prefix", "domain"].contains(&kind)
-                    })
-            }
-            "status" => value == status.as_str(),
-            "version" => served && value == "1",
-            "snapshot_digest" => served && value == HARNESS.digest,
-            // Known server quirk: axum drops a HEAD body after the log layer
-            // has counted it, so a HEAD 400 logs the rejection's length.
-            "bytes" if input.method == Method::HEAD && status == StatusCode::BAD_REQUEST => {
-                ["format", "kind"]
-                    .iter()
-                    .any(|name| value == rejection(name).len().to_string())
-            }
-            "bytes" => value == body_length.to_string(),
-            _ => false,
-        };
-        assert!(good, "unexpected {field:?}: {logs:?}");
+    let mut fields = vec![
+        ("caller", want.caller.to_string()),
+        ("identity_mechanism", want.mechanism.to_string()),
+        ("tool", "mecfeed-serve".to_string()),
+        ("action", "read".to_string()),
+        ("authorization", authorization.to_string()),
+        ("result", result.to_string()),
+        ("reason", want.reason.to_string()),
+        ("duration_ms", String::new()),
+        ("client_ip", peer(input).ip().to_string()),
+        ("method", method.to_string()),
+        ("feed", want.feed.clone()),
+        ("status", want.status.as_str().to_string()),
+        ("bytes", counted_length(input, want).to_string()),
+    ];
+    if want.served.is_some() {
+        fields.push(("version", "1".to_string()));
+        fields.push(("snapshot_digest", HARNESS.digest.clone()));
     }
-    let wanted = if served { 15 } else { 13 };
-    assert_eq!(seen.len(), wanted, "missing fields: {logs:?}");
+    found.sort_unstable();
+    fields.sort_unstable();
+    assert_eq!(found, fields, "audit fields: {logs:?}");
 }
 
-/// Run one input and assert the security properties on the answer and the log.
+/// Keeps the value of every event and span, at any level and from any target.
+#[derive(Clone, Default)]
+struct Everything(Arc<Mutex<Vec<String>>>);
+
+impl Visit for Everything {
+    fn record_str(&mut self, _: &Field, value: &str) {
+        let mut values = self.0.lock().unwrap_or_else(PoisonError::into_inner);
+        values.push(value.to_string());
+    }
+
+    fn record_debug(&mut self, field: &Field, value: &dyn std::fmt::Debug) {
+        self.record_str(field, &format!("{value:?}"));
+    }
+}
+
+impl Subscriber for Everything {
+    fn enabled(&self, _: &Metadata<'_>) -> bool {
+        true
+    }
+
+    fn new_span(&self, attributes: &span::Attributes<'_>) -> span::Id {
+        attributes.record(&mut self.clone());
+        span::Id::from_u64(1)
+    }
+
+    fn record(&self, _: &span::Id, values: &span::Record<'_>) {
+        values.record(&mut self.clone());
+    }
+
+    fn record_follows_from(&self, _: &span::Id, _: &span::Id) {}
+
+    fn event(&self, event: &Event<'_>) {
+        event.record(&mut self.clone());
+    }
+
+    fn enter(&self, _: &span::Id) {}
+
+    fn exit(&self, _: &span::Id) {}
+}
+
+/// The request's `Authorization` values and Basic passwords that would be
+/// recognisable in a log: 8 bytes or more, and in no text that may be logged.
+fn secrets(input: &Input) -> Vec<String> {
+    let mut found = Vec::new();
+    for value in input.headers.get_all(header::AUTHORIZATION) {
+        found.extend(basic_credentials(value).map(|(_, password)| password));
+        found.extend(std::str::from_utf8(value.as_bytes()).map(str::to_string));
+    }
+    let elsewhere = input
+        .headers
+        .iter()
+        .filter(|(name, _)| **name != header::AUTHORIZATION)
+        .map(|(_, value)| String::from_utf8_lossy(value.as_bytes()).into_owned())
+        .chain([input.uri.to_string(), input.method.to_string()])
+        .chain(FIXED_WORDS.map(str::to_string))
+        .chain(
+            FORMATS
+                .iter()
+                .flat_map(|format| KINDS.map(|kind| format!("{format}/{kind}"))),
+        )
+        .chain(["format", "kind"].map(rejection))
+        .chain([HARNESS.digest.clone()])
+        .collect::<Vec<_>>();
+    found.retain(|secret| secret.len() >= 8 && !elsewhere.iter().any(|text| text.contains(secret)));
+    found
+}
+
+/// Send the request again and look for its secrets in everything it traces.
+fn check_trace(input: &Input) {
+    let secrets = secrets(input);
+    if secrets.is_empty() {
+        return;
+    }
+    let everything = Everything::default();
+    tracing::subscriber::with_default(everything.clone(), || {
+        tracing::trace!("capture-canary");
+        HARNESS.runtime.block_on(send(input, &input.uri));
+    });
+    let values = everything.0.lock().unwrap_or_else(PoisonError::into_inner);
+    // The canary is skipped by position: a request may carry the same text.
+    let (canary, traced) = values.split_first().expect("the trace capture saw nothing");
+    assert_eq!(canary, "capture-canary");
+    for secret in &secrets {
+        assert!(
+            !traced.iter().any(|value| value.contains(secret)),
+            "an Authorization secret was traced: {traced:?}"
+        );
+    }
+}
+
+/// Run one input and assert the whole answer, the audit line and the traces.
 ///
 /// Returns the status, or `None` when the input is not a request.
 ///
@@ -414,40 +657,12 @@ pub fn request(data: &[u8]) -> Option<StatusCode> {
         answer = Some(HARNESS.runtime.block_on(send(&input, &input.uri)));
     });
     let (status, headers, body) = answer.expect("the capture ran the request");
-    let (want, feed) = expected(&input);
-    assert_eq!(status, want, "status");
-
-    let get = input.method == Method::GET;
-    match &feed {
-        Some(feed) => {
-            let document = known_body(feed);
-            let etag = format!("\"sha256-{}\"", hex(&Sha256::digest(document)));
-            assert_eq!(headers[header::ETAG], etag.as_str());
-            assert_eq!(headers[header::CACHE_CONTROL], "no-cache");
-            let sent = if get && status == StatusCode::OK {
-                document
-            } else {
-                ""
-            };
-            assert_eq!(body, sent.as_bytes(), "body");
-        }
-        None => {
-            assert!(!headers.contains_key(header::ETAG), "ETag");
-            assert!(
-                !headers.contains_key(header::CACHE_CONTROL),
-                "Cache-Control"
-            );
-            // axum's own rejection of a non-UTF-8 parameter: fixed text, no request bytes.
-            let rejected = status == StatusCode::BAD_REQUEST
-                && ["format", "kind"]
-                    .iter()
-                    .any(|name| body == rejection(name).into_bytes());
-            assert!(body.is_empty() || rejected, "body {body:?}");
-        }
-    }
+    let want = expected(&input);
+    assert_eq!(status, want.status, "status");
+    assert_eq!(headers, expected_headers(&input, &want), "headers");
+    assert_eq!(body, expected_body(&input, &want).into_bytes(), "body");
 
     if status == StatusCode::UNAUTHORIZED {
-        assert!(headers.contains_key(header::WWW_AUTHENTICATE), "challenge");
         // A listed feed and one that does not exist must answer alike.
         for uri in ["/feeds/panos-edl/address", "/feeds/none/such"] {
             let other = HARNESS
@@ -457,7 +672,8 @@ pub fn request(data: &[u8]) -> Option<StatusCode> {
         }
     }
 
-    check_log(&logs, &input, status, body.len());
+    check_log(&logs, &input, &want);
+    check_trace(&input);
     Some(status)
 }
 
@@ -477,7 +693,7 @@ mod tests {
             let status = request(&data).expect("a seed is a request");
             reached.insert(status.as_u16());
         }
-        for status in [200, 304, 401, 403, 404, 405] {
+        for status in [200, 304, 400, 401, 403, 404, 405] {
             assert!(reached.contains(&status), "no seed reaches {status}");
         }
     }

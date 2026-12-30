@@ -52,7 +52,8 @@ loopback-only allowlist rejects every client. Use host networking, or pass
 verified snapshot and answers 503 when the snapshot log does not verify.
 Formats: `panos-edl`, `junos-dynamic-address`, `fortigate-threat-feed`,
 `opnsense-url-table`. Kinds: `address`, `prefix`, `domain` (Junos has no
-`domain`). A feed path without valid credentials gets 401; every other path is 404.
+`domain`). A feed path without valid credentials gets 401, or 400 when it is not valid UTF-8;
+every other path is 404.
 
 `mecfeed-serve` requires `--feed-config` (the MCP server's `feed.json`). It reads
 the operator allowlists at startup and applies them to the current snapshot on

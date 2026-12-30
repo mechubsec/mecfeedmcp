@@ -25,18 +25,22 @@ address the CIDR list refuses.
 
 ## What it checks
 
-- The status equals what the harness's own model of routing, authentication and
-  `If-None-Match` expects, and is never 5xx.
-- A feed is served only to a client listed for it, and the body and `ETag` are
-  that feed's. No other response has an `ETag`, `Cache-Control` or a body, except
-  axum's fixed text on a 400 (a path parameter that is not UTF-8).
-- A 401 has `WWW-Authenticate` and is the same whether or not the feed exists.
-- The log gets one audit line (none for a healthy `/healthz`) whose values all
-  come from fixed sets. Known quirk, allowed: a `HEAD` answered 400 logs the
-  length of the body that was dropped.
+The harness has its own model of routing, authentication and `If-None-Match`,
+and compares the whole answer with it:
+
+- the status, which is never 5xx;
+- the exact set of response headers and their values, and the body;
+- every field of the one audit line (none for a healthy `/healthz`), apart from
+  the value of `duration_ms`;
+- a 401 is the same whether or not the feed exists;
+- no event or span at any level holds the request's `Authorization` value or
+  Basic password. Values under 8 bytes, and values that also occur in fixed text
+  or elsewhere in the request, are not looked for.
 
 ## What it does not cover
 
 hyper's HTTP/1 parser, TLS and certificate verification, connection and rate
-limits, snapshot loading of bad or changing data, expiry, and
-`--allow-anonymous-feeds`.
+limits, snapshot loading of bad or changing data, expiry,
+`--allow-anonymous-feeds`, and whitespace around header values (trimmed before
+the router, as hyper does). Traces are searched for the text as sent, not for
+other encodings of it.
