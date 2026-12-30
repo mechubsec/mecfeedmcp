@@ -2,7 +2,7 @@
 
 > 🚧 **Under construction.** The MCP server publishes an approved snapshot
 > and can read MISP. `mecfeed-serve` serves verified snapshots with client
-> authentication; abuse limits and the security review are not done. Do not deploy it.
+> authentication and abuse limits; the security review is not done. Do not deploy it.
 
 The shared `mecmcp` crates are pinned — to `v0.42.0`.
 
@@ -295,6 +295,39 @@ Until step 2, every feed answers 401.
 Upgrading (Docker): create `clients.json`, readable by uid 65532 (`0644` is
 fine: it holds only hashes of 32-byte secrets and fingerprints). Mount it at
 `/etc/mecfeed-serve/clients.json:ro` and recreate the serve container.
+
+## Limits
+
+`mecfeed-serve` limits what one client can take. Only the request rate can be
+changed, and no limit can be turned off.
+
+| Limit | Value | When exceeded |
+|---|---|---|
+| Open connections | 128 in total, 16 per address | closed before TLS |
+| TLS handshake | 10 s | closed |
+| Reading a request's headers, and idle time between requests | 10 s | closed |
+| Connection reuse | 60 s after it opened | the response in progress finishes, then closed |
+| Download progress, while the client is slower than the server | 32 KiB in every 60 s | closed |
+| Request line plus headers | 16 KiB | 431 |
+| Requests per address | 60 per minute, with a burst of 60 | 429 with `Retry-After` |
+
+An address is one IPv4 address or one IPv6 /64. Every route counts toward the
+rate, including `/healthz` and failed logins.
+
+A download may take as long as it needs while it keeps up about 1 KiB/s. A
+stalled one is closed within two minutes. HTTP/2 is refused.
+
+Clients behind one NAT address, or behind Docker's port mapping, share one
+budget. If many firewalls share an address, raise the rate with
+`--requests-per-minute <N>`, which also sets the burst. The 16 connections per
+address cannot be raised, so give such firewalls separate addresses if they
+reach it.
+
+A host outside `--allow-cidr` sees a closed connection, not a 403. Each refusal
+is logged as `client refused` with `client_ip` and a `reason`: `cidr`,
+`connections-per-address`, `connections-total` or `rate`. The log has at most one
+line per address and reason each minute. Connections closed for being idle or
+too slow are not logged.
 
 ## Tokens and audit
 

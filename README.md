@@ -15,7 +15,7 @@
   <a href="LICENSE"><img alt="License: MIT" src="https://img.shields.io/badge/license-MIT-393834.svg"></a>
 </p>
 
-An MCP server for threat-intel block feeds: an agent proposes indicators, deterministic checks filter them, a human approves, and firewalls pull the published list over HTTPS. **Under construction, not usable in production:** there is no release, abuse limits and the security review are not done, so do not deploy it. Its status is [planned](https://github.com/mechubsec/mecmcp/blob/main/docs/reference.md#servers-built-on-mecmcp).
+An MCP server for threat-intel block feeds: an agent proposes indicators, deterministic checks filter them, a human approves, and firewalls pull the published list over HTTPS. **Under construction, not usable in production:** there is no release and the security review is not done, so do not deploy it. Its status is [planned](https://github.com/mechubsec/mecmcp/blob/main/docs/reference.md#servers-built-on-mecmcp).
 
 ## How to install
 

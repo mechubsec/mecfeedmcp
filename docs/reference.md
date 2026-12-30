@@ -55,7 +55,8 @@ Feeds are at `/feeds/<format>/<kind>`. Formats: `panos-edl` (PAN-OS External Dyn
 - GET and HEAD only on a fixed set of routes: no directory listing, uploads or admin endpoints.
 - TLS only. Clients authenticate with HTTP Basic or a client certificate, behind a client CIDR allowlist (loopback only unless `--allow-cidr` is given). `--allow-anonymous-feeds` turns client authentication off.
 - Each snapshot is signed with Ed25519. A current snapshot that does not verify is not served (503). `ETag` and `If-None-Match` let firewalls fetch only on change.
-- **Not done:** rate limits and other abuse limits, and the security review. Refused client credentials are logged; there is no full access log.
+- Connections, request rate, header size, idle time and stalled downloads are limited; see [Limits](operations.md#limits).
+- **Not done:** the security review. Refused clients are logged; there is no full access log.
 
 Images follow mecmcp's [container standard](https://github.com/mechubsec/mecmcp/blob/main/docs/DOCKER-STANDARD.md) and [packaging standard](https://github.com/mechubsec/mecmcp/blob/main/docs/PACKAGING.md): distroless, uid 65532, no shell. The release workflows build linux/amd64 and linux/arm64 images, but nothing has been released.
 
