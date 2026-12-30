@@ -32,7 +32,7 @@ distributed flood is out of scope; that belongs to the network in front of serve
 | TLS handshake | 10 s | closed |
 | Reading one request's headers, and idle keep-alive | 10 s | closed |
 | Connection reuse | 60 s after it opened | the response in progress finishes, then closed |
-| Download progress, while the client is not keeping up | 64 KiB in every 60 s | closed |
+| Download progress, while the client is not keeping up | 32 KiB in every 60 s | closed |
 | Request line plus headers | 16 KiB | 431, closed |
 | Requests per address | burst of 60, refilled at 60 per minute | 429 with `Retry-After` |
 
@@ -44,10 +44,12 @@ Why these values:
   requests per refresh, so ten firewalls behind one NAT address can refresh together.
 - 60 s reuse limit: it stops one client holding a slot by asking again and again. It
   never cuts a response short.
-- 64 KiB per 60 s is about 1 KiB/s. A download that keeps that pace may take as long as
-  it needs. A stalled one is closed within two windows (120 s).
+- 32 KiB per 60 s means a floor of about 1 KiB/s in practice: the kernel accepts data in
+  lumps of about 63 KB, so a slower client leaves a window empty. A download above the
+  floor may take as long as it needs. A stalled one is closed within two windows (120 s).
 
-An address is one IPv4 address or one IPv6 /64. IPv4-mapped IPv6 counts as IPv4.
+For the caps and the rate, an address is one IPv4 address or one IPv6 /64, and IPv4-mapped
+IPv6 counts as IPv4. How `--allow-cidr` matches does not change.
 
 One new flag, `--requests-per-minute <N>` (default 60, minimum 1), sets both the
 burst and the refill, for sites with many firewalls behind one address. The other
@@ -66,7 +68,7 @@ reads the peer address and, in order:
 **Download progress.** hyper hands the whole response to the socket at once, so
 progress is measured in the guard, as bytes the kernel accepts:
 
-- A 60 s window starts when a write first blocks. If at least 64 KiB was accepted by
+- A 60 s window starts when a write first blocks. If at least 32 KiB was accepted by
   its end, a new window starts. If not, the write fails and the connection closes.
 - A flush that completes (the whole response is in the kernel) ends the check.
 - The kernel's send buffer is fixed at 64 KiB (Linux doubles it to 128 KiB). Left to grow

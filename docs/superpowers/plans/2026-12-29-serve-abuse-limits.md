@@ -6,8 +6,8 @@ Spec: `docs/superpowers/specs/2026-12-29-serve-abuse-limits-design.md`
 
 - Only `crates/mecfeed-serve`, `docs/operations.md`, `docs/reference.md`, `README.md` and `CHANGELOG.md` change. No new crates and no `Cargo.lock` change.
 - `#![forbid(unsafe_code)]` stays. No `unwrap()` outside tests. Doc comments on every `pub(crate)` item. Early returns over nested `if`. No single-letter names except loop indices.
-- Values: 128 connections total, 16 per address, TLS handshake 10 s (axum-server default), header timeout 10 s, reuse limit 60 s, progress 64 KiB per 60 s, headers 16 KiB, rate 60 per minute with an equal burst, maps capped at 4096 entries.
-- An address is one IPv4 address or one IPv6 /64. IPv4-mapped IPv6 counts as IPv4 (`IpAddr::to_canonical`).
+- Values: 128 connections total, 16 per address, TLS handshake 10 s (axum-server default), header timeout 10 s, reuse limit 60 s, progress 32 KiB per 60 s, headers 16 KiB, rate 60 per minute with an equal burst, maps capped at 4096 entries.
+- An address is one IPv4 address or one IPv6 /64. IPv4-mapped IPv6 counts as IPv4 (`IpAddr::to_canonical`). This is for the caps and the rate only; `--allow-cidr` matching does not change.
 - A download that keeps making progress is never cut off. A stalled or too-slow one is closed.
 - Checks before a commit: `cargo fmt --all -- --check`, `cargo clippy --workspace --all-targets --all-features --locked -- -D warnings`, `cargo test --workspace --locked`.
 
