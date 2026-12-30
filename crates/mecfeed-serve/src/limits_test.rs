@@ -1,4 +1,6 @@
-use super::{Gate, NOTE_CAPACITY, NOTE_INTERVAL, ServeLimits, address_key, listen, serve};
+use super::{
+    Gate, NOTE_CAPACITY, NOTE_INTERVAL, SEND_BUFFER_BYTES, ServeLimits, address_key, listen, serve,
+};
 use axum::{Router, middleware, routing::get};
 use axum_server::{Handle, tls_rustls::RustlsConfig};
 use rustls::pki_types::{PrivateKeyDer, ServerName};
@@ -346,6 +348,19 @@ async fn a_peer_outside_the_allowlist_is_dropped_before_tls_and_takes_no_slot() 
 }
 
 #[tokio::test]
+async fn an_accepted_socket_inherits_the_send_buffer() {
+    let listener = listen(SocketAddr::from((NEAR, 0))).expect("listen");
+    let listener = tokio::net::TcpListener::from_std(listener).expect("listener");
+    let address = listener.local_addr().expect("address");
+    let _client = TcpStream::connect(address).await.expect("connect");
+    let (accepted, _) = listener.accept().await.expect("accept");
+    let socket = TcpSocket::from_std_stream(accepted.into_std().expect("std"));
+    // Linux reports double the requested size.
+    let size = socket.send_buffer_size().expect("size");
+    assert_eq!(size, 2 * SEND_BUFFER_BYTES);
+}
+
+#[tokio::test]
 async fn oversized_headers_get_431() {
     let server = start(ServeLimits::default()).await;
     let start_of = "GET /small HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\nX-Pad: ";
@@ -414,7 +429,10 @@ fn an_ipv4_mapped_address_is_its_ipv4_address() {
         vec!["192.0.2.0/24".parse().expect("prefix")],
         ServeLimits::default(),
     );
-    assert!(gate.allows(mapped));
+    assert!(
+        !gate.allows(mapped),
+        "the allowlist matches the raw address"
+    );
 }
 
 #[test]

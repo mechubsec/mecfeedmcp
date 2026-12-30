@@ -56,7 +56,8 @@ impl Default for ServeLimits {
             header_timeout: Duration::from_secs(10),
             reuse_limit: Duration::from_secs(60),
             progress_window: Duration::from_secs(60),
-            progress_bytes: 64 * 1024,
+            // About half a socket-writable lump (~63 KB), so one lump satisfies a window.
+            progress_bytes: 32 * 1024,
         }
     }
 }
@@ -92,7 +93,6 @@ impl Gate {
 
     /// Whether the client allowlist admits `address`.
     pub(crate) fn allows(&self, address: IpAddr) -> bool {
-        let address = address.to_canonical();
         self.allow.iter().any(|net| net.contains(&address))
     }
 
