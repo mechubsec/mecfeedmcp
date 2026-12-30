@@ -1,5 +1,5 @@
 use super::{
-    Gate, NOTE_CAPACITY, NOTE_INTERVAL, SEND_BUFFER_BYTES, ServeLimits, address_key, listen, serve,
+    Gate, MAP_CAPACITY, NOTE_INTERVAL, SEND_BUFFER_BYTES, ServeLimits, address_key, listen, serve,
 };
 use axum::{Router, middleware, routing::get};
 use axum_server::{Handle, tls_rustls::RustlsConfig};
@@ -7,6 +7,7 @@ use rustls::pki_types::{PrivateKeyDer, ServerName};
 use std::{
     io,
     net::{IpAddr, Ipv4Addr, SocketAddr},
+    num::NonZeroU32,
     sync::Arc,
     time::{Duration, Instant},
 };
@@ -205,10 +206,10 @@ async fn a_silent_client_is_closed_at_the_header_timeout() {
     }
 
     let mut idle = server.tls(NEAR).await.expect("tls");
+    let asked = Instant::now();
     get_small(&mut idle).await;
-    let answered = Instant::now();
     read_until_closed(&mut idle).await;
-    assert!(answered.elapsed() >= header_timeout / 2, "closed early");
+    assert!(asked.elapsed() >= header_timeout, "closed early");
     server.wait_for_open(0).await;
 }
 
@@ -242,12 +243,12 @@ async fn a_stalled_download_is_closed() {
     })
     .await;
     let mut stream = server.tls(NEAR).await.expect("tls");
+    let asked = Instant::now();
     send(&mut stream, "/large").await;
     let (_, body) = read_head(&mut stream).await;
     assert_eq!(server.gate.open_connections(), 1);
-    let stalled = Instant::now();
     server.wait_for_open(0).await;
-    assert!(stalled.elapsed() >= window / 2, "closed early");
+    assert!(asked.elapsed() >= window, "closed early");
     assert!(body + read_until_closed(&mut stream).await.len() < LARGE);
 }
 
@@ -451,13 +452,76 @@ fn the_note_map_never_exceeds_its_cap() {
     let gate = Gate::new(Vec::new(), ServeLimits::default());
     let start = Instant::now();
     let numbered = |number: usize| IpAddr::from(Ipv4Addr::from(number as u32));
-    for number in 0..NOTE_CAPACITY + 10 {
+    for number in 0..MAP_CAPACITY + 10 {
         let at = start + Duration::from_micros(number as u64);
         assert!(gate.note_at(numbered(number), "cidr", at));
-        assert!(gate.noted_len() <= NOTE_CAPACITY);
+        assert!(gate.noted_len() <= MAP_CAPACITY);
     }
     let later = start + Duration::from_secs(1);
     // The oldest was evicted, so it logs again; the newest is still remembered.
     assert!(gate.note_at(numbered(0), "cidr", later));
-    assert!(!gate.note_at(numbered(NOTE_CAPACITY + 9), "cidr", later));
+    assert!(!gate.note_at(numbered(MAP_CAPACITY + 9), "cidr", later));
+}
+
+fn per_minute(requests: u32) -> Arc<Gate> {
+    let requests_per_minute = NonZeroU32::new(requests).expect("rate");
+    Gate::new(
+        Vec::new(),
+        ServeLimits {
+            requests_per_minute,
+            ..ServeLimits::default()
+        },
+    )
+}
+
+#[test]
+fn the_burst_is_allowed_then_a_refill_allows_the_next() {
+    let gate = per_minute(3);
+    let (peer, start) = (address("192.0.2.1"), Instant::now());
+    for _ in 0..3 {
+        assert_eq!(gate.check_rate(peer, start), Ok(()));
+    }
+    // One token every 20 s.
+    assert_eq!(gate.check_rate(peer, start), Err(20));
+    let almost = start + Duration::from_millis(19_500);
+    assert_eq!(gate.check_rate(peer, almost), Err(1));
+    let refilled = start + Duration::from_secs(21);
+    assert_eq!(gate.check_rate(peer, refilled), Ok(()));
+    assert!(gate.check_rate(peer, refilled).is_err());
+    // An idle address earns no more than the burst.
+    let much_later = start + Duration::from_secs(3600);
+    for _ in 0..3 {
+        assert_eq!(gate.check_rate(peer, much_later), Ok(()));
+    }
+    assert!(gate.check_rate(peer, much_later).is_err());
+}
+
+#[test]
+fn rate_buckets_are_per_address_key() {
+    let gate = per_minute(1);
+    let start = Instant::now();
+    assert_eq!(gate.check_rate(address("2001:db8:1:2::1"), start), Ok(()));
+    assert!(gate.check_rate(address("2001:db8:1:2::2"), start).is_err());
+    assert_eq!(gate.check_rate(address("2001:db8:1:3::1"), start), Ok(()));
+    assert_eq!(gate.check_rate(address("192.0.2.1"), start), Ok(()));
+    assert!(gate.check_rate(address("::ffff:192.0.2.1"), start).is_err());
+    assert_eq!(gate.check_rate(address("192.0.2.2"), start), Ok(()));
+}
+
+#[test]
+fn the_bucket_map_evicts_the_least_recently_used_at_its_cap() {
+    let gate = per_minute(1);
+    let start = Instant::now();
+    let numbered = |number: usize| IpAddr::from(Ipv4Addr::from(number as u32));
+    let at = |number: usize| start + Duration::from_micros(number as u64);
+    for number in 0..MAP_CAPACITY {
+        assert_eq!(gate.check_rate(numbered(number), at(number)), Ok(()));
+    }
+    // Using the first again makes the second the least recently used.
+    assert!(gate.check_rate(numbered(0), at(MAP_CAPACITY)).is_err());
+    let newcomer = MAP_CAPACITY + 1;
+    assert_eq!(gate.check_rate(numbered(newcomer), at(newcomer)), Ok(()));
+    assert_eq!(gate.bucket_count(), MAP_CAPACITY);
+    assert!(gate.check_rate(numbered(0), at(newcomer)).is_err());
+    assert_eq!(gate.check_rate(numbered(1), at(newcomer)), Ok(()));
 }

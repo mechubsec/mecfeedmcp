@@ -1,4 +1,4 @@
-//! Connection limits, timeouts and download progress for the feed listener.
+//! Connection limits, request rate, timeouts and download progress for the feed listener.
 
 use crate::tls::PeerCertAcceptor;
 use axum::Router;
@@ -7,8 +7,10 @@ use ipnet::IpNet;
 use std::{
     collections::HashMap,
     future::Ready,
+    hash::Hash,
     io::{self, IoSlice},
     net::{IpAddr, Ipv6Addr, SocketAddr},
+    num::NonZeroU32,
     pin::Pin,
     sync::{Arc, Mutex, PoisonError},
     task::{Context, Poll},
@@ -28,8 +30,8 @@ const BACKLOG: u32 = 1024;
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// How often one address and reason is logged.
 const NOTE_INTERVAL: Duration = Duration::from_secs(60);
-/// Most address and reason pairs remembered for logging.
-const NOTE_CAPACITY: usize = 4096;
+/// Most entries kept in each per-address map.
+const MAP_CAPACITY: usize = 4096;
 
 /// The listener's limits. Tests pass short values.
 #[derive(Clone, Copy, Debug)]
@@ -46,6 +48,8 @@ pub(crate) struct ServeLimits {
     pub(crate) progress_window: Duration,
     /// Bytes the kernel must accept in each window.
     pub(crate) progress_bytes: u64,
+    /// Requests per minute from one address, which is also the burst.
+    pub(crate) requests_per_minute: NonZeroU32,
 }
 
 impl Default for ServeLimits {
@@ -58,6 +62,7 @@ impl Default for ServeLimits {
             progress_window: Duration::from_secs(60),
             // About half a socket-writable lump (~63 KB), so one lump satisfies a window.
             progress_bytes: 32 * 1024,
+            requests_per_minute: NonZeroU32::MIN.saturating_add(59),
         }
     }
 }
@@ -70,7 +75,28 @@ fn address_key(address: IpAddr) -> IpAddr {
     }
 }
 
-/// The client allowlist, the open-connection counts and the denial log.
+/// Evict the least recently used entry when `key` is new and the map is full.
+fn make_room<K: Copy + Eq + Hash, V>(map: &mut HashMap<K, V>, key: &K, used: fn(&V) -> Instant) {
+    if map.len() < MAP_CAPACITY || map.contains_key(key) {
+        return;
+    }
+    let oldest = map
+        .iter()
+        .min_by_key(|(_, value)| used(value))
+        .map(|(key, _)| *key);
+    if let Some(oldest) = oldest {
+        map.remove(&oldest);
+    }
+}
+
+/// One address's token bucket.
+#[derive(Debug)]
+struct Bucket {
+    tokens: f64,
+    updated: Instant,
+}
+
+/// The client allowlist, the open-connection counts, the request rates and the denial log.
 #[derive(Debug)]
 pub(crate) struct Gate {
     allow: Vec<IpNet>,
@@ -78,6 +104,7 @@ pub(crate) struct Gate {
     pub(crate) limits: ServeLimits,
     open: Mutex<HashMap<IpAddr, usize>>,
     noted: Mutex<HashMap<(IpAddr, &'static str), Instant>>,
+    buckets: Mutex<HashMap<IpAddr, Bucket>>,
 }
 
 impl Gate {
@@ -88,6 +115,7 @@ impl Gate {
             limits,
             open: Mutex::default(),
             noted: Mutex::default(),
+            buckets: Mutex::default(),
         })
     }
 
@@ -136,18 +164,46 @@ impl Gate {
         {
             return false;
         }
-        if noted.len() >= NOTE_CAPACITY && !noted.contains_key(&key) {
-            let oldest = noted
-                .iter()
-                .min_by_key(|(_, last)| **last)
-                .map(|(key, _)| *key);
-            if let Some(oldest) = oldest {
-                noted.remove(&oldest);
-            }
-        }
+        make_room(&mut noted, &key, |last| *last);
         noted.insert(key, now);
-        tracing::info!(client_ip = %address.to_canonical(), reason, "connection refused");
+        drop(noted);
+        tracing::info!(client_ip = %address.to_canonical(), reason, "client refused");
         true
+    }
+
+    /// Spend one request from the address's bucket.
+    ///
+    /// # Errors
+    ///
+    /// Returns the whole seconds until the next request is allowed, at least 1.
+    pub(crate) fn check_rate(&self, address: IpAddr, now: Instant) -> Result<(), u64> {
+        let key = address_key(address);
+        let burst = f64::from(self.limits.requests_per_minute.get());
+        let per_second = burst / 60.0;
+        let mut buckets = self.buckets.lock().unwrap_or_else(PoisonError::into_inner);
+        make_room(&mut buckets, &key, |bucket| bucket.updated);
+        let bucket = buckets.entry(key).or_insert(Bucket {
+            tokens: burst,
+            updated: now,
+        });
+        let idle = now.saturating_duration_since(bucket.updated);
+        bucket.tokens = (bucket.tokens + idle.as_secs_f64() * per_second).min(burst);
+        // Concurrent requests can arrive out of order; time must not run backwards.
+        bucket.updated = bucket.updated.max(now);
+        if bucket.tokens < 1.0 {
+            return Err(((1.0 - bucket.tokens) / per_second).ceil().max(1.0) as u64);
+        }
+        bucket.tokens -= 1.0;
+        Ok(())
+    }
+
+    /// Addresses that have a bucket.
+    #[cfg(test)]
+    pub(crate) fn bucket_count(&self) -> usize {
+        self.buckets
+            .lock()
+            .unwrap_or_else(PoisonError::into_inner)
+            .len()
     }
 
     #[cfg(test)]
