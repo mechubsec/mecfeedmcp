@@ -21,3 +21,9 @@ proptest-regressions/
 .gstack/
 .review-codex/
 __pycache__/
+
+# fuzzing (fuzz/README.md)
+/fuzz/target/
+/fuzz/corpus/
+/fuzz/artifacts/
+/fuzz/coverage/
