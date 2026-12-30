@@ -33,6 +33,7 @@
 - The installer sets up daily rotation for both audit logs. Until now the package did not include it, so the MCP server's `audit.jsonl` grew until an operator set it up.
 - A fuzz target for the `mecfeed-serve` request path (`fuzz/`); `cargo test` replays its seeds.
 - The MCP server records the last version it published (`<changeset_state_file>.published`) and does not start when the stored snapshots do not include it; `mecfeed-serve` answers 503 when `current` goes back while it runs. See docs/operations.md, "Starting over or restoring a backup".
-- Stored snapshot files have a size limit: 64 MiB for `snapshot.json`.
-- `mecfeed-serve` retries a snapshot set that does not verify every 5 seconds at most, writes at most 256 refusal lines a minute, escapes and shortens error text in its log, and sends the real `Content-Length` on HEAD.
+- Stored snapshot files have a size limit: 64 MiB for `snapshot.json`. The packaged `mecfeed-serve` unit has `MemoryMax=2G`.
+- The MCP server names a version whose publish did not finish, and docs/operations.md has the repair steps.
+- `mecfeed-serve` retries a snapshot set that does not verify every 5 seconds at most, writes at most 256 refusal lines a minute (and 256 for hosts outside `--allow-cidr`), escapes and shortens error text in its log, and sends the real `Content-Length` on HEAD.
 - Docs: README `Install with your agent` prompt and `guides/agent-install.md`. The guide stops while the project has no usable release.
