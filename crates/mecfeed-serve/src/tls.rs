@@ -1,6 +1,7 @@
 //! rustls server configuration, with optional client-certificate verification,
 //! and an acceptor that tags each request with its connection's client-cert fingerprint.
 
+use crate::limits::{Gate, GuardedStream, LimitAcceptor};
 use anyhow::{Context, Result};
 use axum_server::{
     accept::Accept,
@@ -21,8 +22,9 @@ use std::{
     pin::Pin,
     sync::Arc,
     task::{Context as TaskContext, Poll},
+    time::{Duration, Instant},
 };
-use tokio::io::{AsyncRead, AsyncWrite};
+use tokio::net::TcpStream;
 use tokio_rustls::server::TlsStream;
 
 /// SHA-256 of the client's leaf certificate DER; `None` when it sent none.
@@ -84,33 +86,41 @@ pub(crate) fn server_config(
     Ok(Arc::new(config))
 }
 
-/// axum-server's rustls acceptor, plus the peer fingerprint on every request.
+/// Time a client has to finish the TLS handshake.
+const HANDSHAKE_TIMEOUT: Duration = Duration::from_secs(10);
+
+/// When the connection was accepted.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Opened(pub(crate) Instant);
+
+/// The connection gate, then axum-server's rustls acceptor, plus the peer
+/// fingerprint and accept time on every request.
 #[derive(Clone)]
 pub(crate) struct PeerCertAcceptor {
-    inner: RustlsAcceptor,
+    inner: RustlsAcceptor<LimitAcceptor>,
 }
 
 impl PeerCertAcceptor {
-    /// Wrap a rustls config.
-    pub(crate) fn new(config: RustlsConfig) -> Self {
+    /// Wrap a rustls config behind the gate.
+    pub(crate) fn new(config: RustlsConfig, gate: Arc<Gate>) -> Self {
         Self {
-            inner: RustlsAcceptor::new(config),
+            inner: RustlsAcceptor::new(config)
+                .handshake_timeout(HANDSHAKE_TIMEOUT)
+                .acceptor(LimitAcceptor { gate }),
         }
     }
 }
 
-impl<I, S> Accept<I, S> for PeerCertAcceptor
+impl<S> Accept<TcpStream, S> for PeerCertAcceptor
 where
-    I: AsyncRead + AsyncWrite + Unpin + Send + 'static,
     S: Send + 'static,
-    RustlsAcceptor: Accept<I, S, Stream = TlsStream<I>, Service = TlsService<S>>,
-    <RustlsAcceptor as Accept<I, S>>::Future: Send + 'static,
 {
-    type Stream = TlsStream<I>;
+    type Stream = TlsStream<GuardedStream<TcpStream>>;
     type Service = WithPeerCert<TlsService<S>>;
     type Future = Pin<Box<dyn Future<Output = io::Result<(Self::Stream, Self::Service)>> + Send>>;
 
-    fn accept(&self, stream: I, service: S) -> Self::Future {
+    fn accept(&self, stream: TcpStream, service: S) -> Self::Future {
+        let opened = Opened(Instant::now());
         let accepting = self.inner.accept(stream, service);
         Box::pin(async move {
             let (stream, service) = accepting.await?;
@@ -125,17 +135,19 @@ where
                 WithPeerCert {
                     inner: service,
                     peer: PeerCert(fingerprint),
+                    opened,
                 },
             ))
         })
     }
 }
 
-/// A per-connection service that inserts [`PeerCert`] into each request.
+/// A per-connection service that inserts [`PeerCert`] and [`Opened`] into each request.
 #[derive(Clone)]
 pub(crate) struct WithPeerCert<S> {
     inner: S,
     peer: PeerCert,
+    opened: Opened,
 }
 
 impl<S, B> tower::Service<axum::http::Request<B>> for WithPeerCert<S>
@@ -152,6 +164,7 @@ where
 
     fn call(&mut self, mut request: axum::http::Request<B>) -> Self::Future {
         request.extensions_mut().insert(self.peer);
+        request.extensions_mut().insert(self.opened);
         self.inner.call(request)
     }
 }

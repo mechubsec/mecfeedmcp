@@ -5,6 +5,7 @@
 #![warn(missing_docs)]
 
 mod clients;
+mod limits;
 mod snapshots;
 mod tls;
 
@@ -23,6 +24,7 @@ use base64::Engine;
 use clap::Parser;
 use clients::{Clients, Denial};
 use ipnet::IpNet;
+use limits::{Gate, ServeLimits};
 use mecfeedmcp_core::{
     FeedFormat, IndicatorKind, Limits, Policy, PublicKey, TrustedKeys, render_feed,
 };
@@ -31,10 +33,11 @@ use serde::{Deserialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
 use snapshots::Loaded;
 use std::{
-    net::{IpAddr, SocketAddr},
+    net::SocketAddr,
+    num::NonZeroU32,
     path::PathBuf,
     sync::{Arc, PoisonError, RwLock},
-    time::{SystemTime, UNIX_EPOCH},
+    time::{Duration, Instant, SystemTime, UNIX_EPOCH},
 };
 use tokio::signal::unix::{SignalKind, signal};
 
@@ -91,6 +94,11 @@ struct Args {
     /// Print a new Basic password on stdout and its `basic_sha256` on stderr, then exit.
     #[arg(long, conflicts_with = "print_cert_fingerprint")]
     generate_basic_password: bool,
+
+    /// Requests per minute from one client address (an IPv4 address or IPv6 /64),
+    /// and also the burst. Raise it for sites with many firewalls behind one address.
+    #[arg(long, value_name = "N", default_value_t = ServeLimits::default().requests_per_minute)]
+    requests_per_minute: NonZeroU32,
 
     /// Print the SHA-256 of the first certificate in a PEM file (for `cert_sha256`), then exit.
     #[arg(long, value_name = "PEM")]
@@ -179,7 +187,7 @@ fn load_trusted_keys(paths: &[PathBuf]) -> Result<TrustedKeys> {
 #[derive(Clone)]
 struct App {
     snapshot_dir: PathBuf,
-    allow: Vec<IpNet>,
+    gate: Arc<Gate>,
     policy: Policy,
     /// Keys the current snapshot's signature must verify against.
     trusted: TrustedKeys,
@@ -291,9 +299,14 @@ async fn main() -> Result<()> {
         args.allow_cidr
     };
 
+    let limits = ServeLimits {
+        requests_per_minute: args.requests_per_minute,
+        ..ServeLimits::default()
+    };
+    let gate = Gate::new(allow, limits);
     let app = App {
         snapshot_dir,
-        allow,
+        gate: Arc::clone(&gate),
         policy,
         trusted,
         clients,
@@ -302,10 +315,11 @@ async fn main() -> Result<()> {
     };
     let router = router(app);
 
+    let listener =
+        limits::listen(args.listen).with_context(|| format!("listening on {}", args.listen))?;
+
     tracing::info!(listen = %args.listen, "mecfeed-serve listening (TLS only)");
-    axum_server::bind(args.listen)
-        .acceptor(tls::PeerCertAcceptor::new(tls))
-        .serve(router.into_make_service_with_connect_info::<SocketAddr>())
+    limits::serve(listener, tls, gate, router, axum_server::Handle::new())
         .await
         .context("feed server exited")?;
     Ok(())
@@ -340,11 +354,6 @@ fn cert_fingerprint(path: &std::path::Path) -> Result<String> {
     Ok(hex(&Sha256::digest(cert.as_ref())))
 }
 
-fn client_allowed(allow: &[IpNet], addr: SocketAddr) -> bool {
-    let ip: IpAddr = addr.ip();
-    allow.iter().any(|net| net.contains(&ip))
-}
-
 async fn healthz(method: Method) -> Response {
     match method {
         Method::GET | Method::HEAD => StatusCode::OK.into_response(),
@@ -359,10 +368,47 @@ async fn require_allowed_client(
     request: Request,
     next: Next,
 ) -> Response {
-    if !client_allowed(&app.allow, addr) {
+    if !app.gate.allows(addr.ip()) {
         return StatusCode::FORBIDDEN.into_response();
     }
     next.run(request).await
+}
+
+/// Router-wide request rate per client address; failed logins and unknown paths count too.
+async fn require_rate(
+    ConnectInfo(addr): ConnectInfo<SocketAddr>,
+    State(app): State<App>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let Err(wait_seconds) = app.gate.check_rate(addr.ip(), Instant::now()) else {
+        return next.run(request).await;
+    };
+    app.gate.note(addr.ip(), "rate");
+    (
+        StatusCode::TOO_MANY_REQUESTS,
+        [(header::RETRY_AFTER, HeaderValue::from(wait_seconds))],
+    )
+        .into_response()
+}
+
+/// Close a connection that has been open for `reuse_limit`, once this response is sent.
+async fn close_old_connection(
+    State(reuse_limit): State<Duration>,
+    request: Request,
+    next: Next,
+) -> Response {
+    let old = request
+        .extensions()
+        .get::<tls::Opened>()
+        .is_some_and(|opened| opened.0.elapsed() >= reuse_limit);
+    let mut response = next.run(request).await;
+    if old {
+        response
+            .headers_mut()
+            .insert(header::CONNECTION, HeaderValue::from_static("close"));
+    }
+    response
 }
 
 /// `WWW-Authenticate` value on every 401.
@@ -415,15 +461,22 @@ async fn require_client(
 }
 
 fn router(app: App) -> Router {
+    let reuse_limit = app.gate.limits.reuse_limit;
     Router::new()
         .route("/feeds/{format}/{kind}", any(feed))
         // Only the feed route above is covered; routes added after it are not.
         .route_layer(middleware::from_fn_with_state(app.clone(), require_client))
         .route("/healthz", any(healthz))
         .fallback(|| async { StatusCode::NOT_FOUND })
+        // A later layer wraps an earlier one: the CIDR gate runs before the rate.
+        .layer(middleware::from_fn_with_state(app.clone(), require_rate))
         .layer(middleware::from_fn_with_state(
             app.clone(),
             require_allowed_client,
+        ))
+        .layer(middleware::from_fn_with_state(
+            reuse_limit,
+            close_old_connection,
         ))
         .with_state(app)
 }
@@ -600,7 +653,7 @@ async fn feed(
 
 #[cfg(test)]
 mod tests {
-    use super::{App, FeedPolicyConfig, client_allowed, hex, load_trusted_keys, router};
+    use super::{App, FeedPolicyConfig, Gate, ServeLimits, hex, load_trusted_keys, router};
     use axum::{
         body::{Body, to_bytes},
         extract::connect_info::MockConnectInfo,
@@ -608,7 +661,6 @@ mod tests {
     };
     use base64::prelude::*;
     use ed25519_dalek::{Signer, SigningKey};
-    use ipnet::IpNet;
     use mecfeedmcp_core::{
         FeedVersions, IndicatorKind, Limits, Policy, Proposal, ProposedEntry, PublicKey,
         TrustedKeys, encode_signature_file, signed_message,
@@ -753,7 +805,7 @@ mod tests {
     fn app_with(dir: &Path, peer: [u8; 4], policy: Policy, keys: TrustedKeys) -> axum::Router {
         router(App {
             snapshot_dir: dir.to_path_buf(),
-            allow: vec!["127.0.0.0/8".parse().expect("loopback")],
+            gate: loopback_gate(),
             policy,
             trusted: keys,
             clients: None,
@@ -761,6 +813,82 @@ mod tests {
             cache: std::sync::Arc::default(),
         })
         .layer(MockConnectInfo(SocketAddr::from((peer, 1))))
+    }
+
+    /// The real router with a two-request burst, as seen from `peer`.
+    fn rate_limited(dir: &Path, peer: [u8; 4]) -> (std::sync::Arc<Gate>, axum::Router) {
+        let gate = Gate::new(
+            vec!["127.0.0.0/8".parse().expect("loopback")],
+            ServeLimits {
+                requests_per_minute: std::num::NonZeroU32::new(2).expect("rate"),
+                ..ServeLimits::default()
+            },
+        );
+        let app = router(App {
+            gate: std::sync::Arc::clone(&gate),
+            snapshot_dir: dir.to_path_buf(),
+            policy: empty_policy(),
+            trusted: trusted(&[&test_key(1)]),
+            clients: Some(std::sync::Arc::new(panos_clients())),
+            reload: std::sync::Arc::default(),
+            cache: std::sync::Arc::default(),
+        })
+        .layer(MockConnectInfo(SocketAddr::from((peer, 1))));
+        (gate, app)
+    }
+
+    #[tokio::test]
+    async fn failed_logins_and_unknown_paths_count_toward_the_rate() {
+        let dir = one_version_dir();
+        let (_, app) = rate_limited(dir.path(), [127, 0, 0, 1]);
+        let feed = "/feeds/panos-edl/address";
+        let (status, _, _) = send_as(&app, Method::GET, feed, None).await;
+        assert_eq!(status, StatusCode::UNAUTHORIZED);
+        let (status, _, _) = send_as(&app, Method::GET, "/nope", None).await;
+        assert_eq!(status, StatusCode::NOT_FOUND);
+        let good = basic_header("panosvm", PANOS_PASSWORD);
+        for uri in [feed, "/healthz", "/nope"] {
+            let (status, headers, body) = send_as(&app, Method::GET, uri, Some(&good)).await;
+            assert_eq!(status, StatusCode::TOO_MANY_REQUESTS, "{uri}");
+            let wait: u64 = headers[header::RETRY_AFTER]
+                .to_str()
+                .expect("ascii")
+                .parse()
+                .expect("seconds");
+            assert!((1..=30).contains(&wait), "{wait}");
+            assert!(body.is_empty());
+        }
+    }
+
+    #[tokio::test]
+    async fn a_peer_outside_the_allowlist_gets_403_and_no_bucket() {
+        let dir = one_version_dir();
+        let (gate, app) = rate_limited(dir.path(), [8, 8, 8, 8]);
+        for _ in 0..3 {
+            let (status, _, _) = send_as(&app, Method::GET, "/healthz", None).await;
+            assert_eq!(status, StatusCode::FORBIDDEN);
+        }
+        assert_eq!(gate.bucket_count(), 0);
+    }
+
+    #[test]
+    fn requests_per_minute_defaults_to_60_and_refuses_zero() {
+        use clap::Parser;
+        let base = ["mecfeed-serve", "--generate-basic-password"];
+        let parsed = super::Args::try_parse_from(base).expect("default");
+        assert_eq!(parsed.requests_per_minute.get(), 60);
+        let with = |value: &'static str| {
+            super::Args::try_parse_from(base.iter().chain(&["--requests-per-minute", value]))
+        };
+        assert_eq!(with("600").expect("600").requests_per_minute.get(), 600);
+        assert!(with("0").is_err());
+    }
+
+    fn loopback_gate() -> std::sync::Arc<Gate> {
+        Gate::new(
+            vec!["127.0.0.0/8".parse().expect("loopback")],
+            ServeLimits::default(),
+        )
     }
 
     const PANOS_PASSWORD: &str = "s3cret-password";
@@ -869,7 +997,7 @@ mod tests {
     fn app_with_clients(dir: &Path) -> axum::Router {
         router(App {
             snapshot_dir: dir.to_path_buf(),
-            allow: vec!["127.0.0.0/8".parse().expect("loopback")],
+            gate: loopback_gate(),
             policy: empty_policy(),
             trusted: trusted(&[&test_key(1)]),
             clients: Some(std::sync::Arc::new(panos_clients())),
@@ -1338,6 +1466,38 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn the_real_router_closes_an_old_connection() {
+        let dir = one_version_dir();
+        let gate = Gate::new(
+            vec!["127.0.0.0/8".parse().expect("loopback")],
+            ServeLimits {
+                reuse_limit: std::time::Duration::ZERO,
+                ..ServeLimits::default()
+            },
+        );
+        let app = router(App {
+            gate,
+            snapshot_dir: dir.path().to_path_buf(),
+            policy: empty_policy(),
+            trusted: trusted(&[&test_key(1)]),
+            clients: None,
+            reload: std::sync::Arc::default(),
+            cache: std::sync::Arc::default(),
+        })
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))));
+        let old = Request::builder()
+            .uri("/healthz")
+            .extension(crate::tls::Opened(std::time::Instant::now()))
+            .body(Body::empty())
+            .expect("request");
+        let response = app.clone().oneshot(old).await.expect("response");
+        assert_eq!(response.headers()[header::CONNECTION], "close");
+        // Without an accept time, as in the other router tests, nothing is added.
+        let (_, headers, _) = send(&app, Method::GET, "/healthz", None).await;
+        assert!(!headers.contains_key(header::CONNECTION));
+    }
+
+    #[tokio::test]
     async fn allowlist_covers_unmatched_routes() {
         let dir = one_version_dir();
         let outsider = app_for_peer(dir.path(), [8, 8, 8, 8]);
@@ -1585,11 +1745,9 @@ mod tests {
 
     #[test]
     fn loopback_is_allowed_by_default_prefix() {
-        let allow: Vec<IpNet> = vec!["127.0.0.0/8".parse().expect("loopback prefix parses")];
-        let addr = SocketAddr::new(IpAddr::from([127, 0, 0, 1]), 1);
-        assert!(client_allowed(&allow, addr));
-        let addr = SocketAddr::new(IpAddr::from([8, 8, 8, 8]), 1);
-        assert!(!client_allowed(&allow, addr));
+        let gate = loopback_gate();
+        assert!(gate.allows(IpAddr::from([127, 0, 0, 1])));
+        assert!(!gate.allows(IpAddr::from([8, 8, 8, 8])));
     }
 
     #[test]
@@ -1657,7 +1815,7 @@ mod tests {
         .expect("server config");
         let app = App {
             snapshot_dir: dir.to_path_buf(),
-            allow: vec!["127.0.0.0/8".parse().expect("loopback")],
+            gate: loopback_gate(),
             policy: empty_policy(),
             trusted: trusted(&[&test_key(1)]),
             clients: Some(std::sync::Arc::new(
@@ -1667,12 +1825,15 @@ mod tests {
             cache: std::sync::Arc::default(),
         };
         let handle = axum_server::Handle::new();
-        let server = axum_server::bind(SocketAddr::from(([127, 0, 0, 1], 0)))
-            .handle(handle.clone())
-            .acceptor(crate::tls::PeerCertAcceptor::new(
-                axum_server::tls_rustls::RustlsConfig::from_config(config),
-            ));
-        tokio::spawn(server.serve(router(app).into_make_service_with_connect_info::<SocketAddr>()));
+        let listener =
+            crate::limits::listen(SocketAddr::from(([127, 0, 0, 1], 0))).expect("listen");
+        tokio::spawn(crate::limits::serve(
+            listener,
+            axum_server::tls_rustls::RustlsConfig::from_config(config),
+            std::sync::Arc::clone(&app.gate),
+            router(app),
+            handle.clone(),
+        ));
         handle.listening().await.expect("bound")
     }
 
