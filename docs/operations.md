@@ -21,6 +21,8 @@ The shared `mecmcp` crates are pinned — to `v0.42.0`.
 | `/etc/mecfeed-serve/tls.crt`, `tls.key` | feed-server TLS material |
 | `/etc/mecfeed-serve/snapshot-signing.pub` | trusted snapshot public key (`0644 root`) |
 | `/etc/mecfeed-serve/clients.json` | client list (`0640 root:root`, read through `LoadCredential`) |
+| `/var/lib/mecfeed-serve/audit.jsonl` | feed server access log (`0600 mecfeed-serve`) |
+| `/etc/logrotate.d/mecfeedmcp-audit`, `mecfeed-serve-audit` | daily rotation of both audit logs, 14 kept |
 
 The installer never enables either unit. Create config and credentials first,
 then `systemctl enable --now mecfeedmcp.service` (and `mecfeed-serve.service`
@@ -28,7 +30,7 @@ once TLS files exist).
 
 After renewing the feed server's certificate, run `systemctl reload mecfeed-serve`
 (or send SIGHUP). It re-reads `tls.crt`, `tls.key` and the `--client-ca` file, if
-set; open connections stay up. A reload that fails logs an error and keeps the
+set, and reopens the access log; open connections stay up. A reload that fails logs an error and keeps the
 previous certificate, so check the journal. `clients.json` still needs a restart.
 
 ## Docker
@@ -327,10 +329,62 @@ If they reach it, use host networking for Docker, or let the firewalls connect
 from separate addresses (separate /64s for IPv6).
 
 A host outside `--allow-cidr` sees a closed connection, not a 403. Each refusal
-is logged as `client refused` with `client_ip` and a `reason`: `cidr`,
+is in the [access log](#access-log) as `client refused` with `client_ip` and a `reason`: `cidr`,
 `connections-per-address`, `connections-total`, `connection-rate` or `rate`. The
 log has at most one line per address and reason each minute, for up to 4096
-addresses. Connections closed for being idle or too slow are not logged.
+addresses. A stalled download is logged the same way, as `download closed` with the
+reason `download-stalled`. Connections closed for being idle are not logged.
+
+## Access log
+
+`mecfeed-serve` writes one line for each request it answers, so you can see which
+version a firewall last got and who was refused. The packaged unit writes JSON to
+`/var/lib/mecfeed-serve/audit.jsonl` (`--audit-log-file`) and to the journal
+(`--audit-format json`). In a container the lines go to stderr. They stay on this
+host: nothing forwards them.
+
+The last version each client got, by feed, and when. It also reads the rotated files:
+
+```sh
+zcat -f /var/lib/mecfeed-serve/audit.jsonl* | jq -rR 'fromjson? | select(.fields.result == "ok") | [.timestamp, .fields.caller, .fields.feed, .fields.version] | @tsv' | sort | awk -F'\t' '{ last[$2 "\t" $3] = $4 "\t" $1 } END { for (key in last) print key "\t" last[key] }'
+```
+
+| Field | Value |
+|---|---|
+| `caller` | the client's name in `clients.json`, also after a wrong password; else empty |
+| `identity_mechanism` | `basic` or `client-cert` once the client has proved who it is, else `none` |
+| `authorization` | `denied`, `allowed` (an identified client) or `no_auth` |
+| `result` | `ok`, `denied` or `error` |
+| `reason` | why it was refused or failed, for example `bad-password` or `not-verified` |
+| `client_ip`, `method`, `status`, `duration_ms`, `bytes` | the request and its answer |
+| `feed` | for example `panos-edl/address`; `other` for anything that is not a feed |
+| `version`, `snapshot_digest` | the snapshot served, on 200 and 304 |
+
+- **A 200 means served, not received.** If the client then stalls, a second line
+  has the reason `download-stalled`.
+- **Not logged:** passwords, user names that are not in `clients.json`, paths,
+  queries, a `/healthz` answered 200, failed TLS handshakes (including a client
+  certificate from the wrong CA), and requests refused before they are understood,
+  such as headers over 16 KiB. Requests over the rate share one line a minute.
+- **`RUST_LOG` filters stderr, not the file.** A value such as `warn` or
+  `mecfeed_serve=debug` hides the lines there. In a container, add `audit=info` to
+  it, for example `mecfeed_serve=debug,audit=info`.
+- **Size.** One address can write at most 60 lines a minute, roughly 30 to 40 MB a
+  day. Many hostile addresses in `--allow-cidr` can write that much each. Rotation
+  runs daily, and `maxsize 100M` only counts when logrotate runs. To check the
+  size every hour, run `systemctl edit logrotate.timer` and add:
+
+  ```ini
+  [Timer]
+  OnCalendar=
+  OnCalendar=hourly
+  ```
+- **If the disk fills up,** feeds are still served and lines are missing from the
+  file without a warning. The journal still gets them. If the file cannot be
+  opened at startup, the server does not start.
+- **An existing install** needs the new unit (`MECFEEDMCP_FORCE_UNIT=1`) to get
+  the file. Until then the lines go to the journal only. That flag also replaces
+  edited logrotate fragments.
 
 ## Tokens and audit
 

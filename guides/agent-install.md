@@ -142,7 +142,8 @@ anything. Then read and report:
     snapshot signing key (created once, never replaced) with its public half
     in `/etc/mecfeed-serve/snapshot-signing.pub`, and an empty `clients.json`
     (so every feed answers 401 until a client is added);
-  - `apt-get install` of `curl` and `ca-certificates`;
+  - `mecfeedmcp-audit` and `mecfeed-serve-audit` in `/etc/logrotate.d/`;
+  - `apt-get install` of `curl`, `ca-certificates` and `logrotate`;
   - a probe of whether systemd's egress filter is enforced, reported as
     informational;
   - no listening port of its own. It makes no network calls other than
@@ -320,6 +321,7 @@ remote clients use an SSH tunnel or a TLS reverse proxy, never
   and scopes, never secrets), the safety mode, which firewalls are expected to
   pull from where, and how to uninstall: stop and disable both units, remove
   `/usr/local/bin/mecfeedmcp`, `/usr/local/bin/mecfeed-serve`, the units,
+  `/etc/logrotate.d/mecfeedmcp-audit`, `/etc/logrotate.d/mecfeed-serve-audit`,
   `/etc/mecfeedmcp`, `/etc/mecfeed-serve`, `/var/lib/mecfeedmcp`,
   `/var/lib/mecfeed-serve`, `/var/lib/mecfeed-snapshots` and the two users
   (LXC); remove both containers and the state and snapshot directories

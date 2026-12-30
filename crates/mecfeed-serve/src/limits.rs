@@ -1,6 +1,9 @@
 //! Connection limits, request rate, timeouts and download progress for the feed listener.
 
-use crate::tls::PeerCertAcceptor;
+use crate::{
+    access::{ACTION, TOOL},
+    tls::PeerCertAcceptor,
+};
 use axum::Router;
 use axum_server::{accept::Accept, tls_rustls::RustlsConfig};
 use ipnet::IpNet;
@@ -26,6 +29,8 @@ use tokio::{
 const SEND_BUFFER_BYTES: u32 = 64 * 1024;
 /// Listen backlog.
 const BACKLOG: u32 = 1024;
+/// Log reason for a download closed for lack of progress.
+const STALLED: &str = "download-stalled";
 /// Largest request line plus headers.
 const MAX_HEADER_BYTES: usize = 16 * 1024;
 /// How often one address and reason is logged.
@@ -161,7 +166,7 @@ impl Gate {
         })
     }
 
-    /// Log a denial, at most once per address and reason per minute.
+    /// Log a refused or closed connection, at most once per address and reason per minute.
     pub(crate) fn note(&self, address: IpAddr, reason: &'static str) {
         self.note_at(address, reason, Instant::now());
     }
@@ -179,8 +184,25 @@ impl Gate {
         make_room(&mut noted, &key, |last| *last);
         noted.insert(key, now);
         drop(noted);
-        // The raw form, because that is what the allowlist matched.
-        tracing::info!(client_ip = %address, reason, "client refused");
+        // A stall is not a refusal: the client had already been let in.
+        let (authorization, result, message) = if reason == STALLED {
+            ("no_auth", "error", "download closed")
+        } else {
+            ("denied", "denied", "client refused")
+        };
+        // The raw address, because that is what the allowlist matched.
+        tracing::info!(
+            target: "audit",
+            caller = %"",
+            identity_mechanism = %"none",
+            tool = %TOOL,
+            action = %ACTION,
+            authorization = %authorization,
+            result = %result,
+            reason = %reason,
+            client_ip = %address,
+            "{message}"
+        );
         true
     }
 
@@ -291,7 +313,8 @@ impl<S> Accept<TcpStream, S> for LimitAcceptor {
             })?;
             let guarded = GuardedStream {
                 inner: stream,
-                _slot: slot,
+                slot,
+                peer: peer.ip(),
                 progress: None,
                 progress_window: self.gate.limits.progress_window,
                 progress_bytes: self.gate.limits.progress_bytes,
@@ -306,7 +329,9 @@ impl<S> Accept<TcpStream, S> for LimitAcceptor {
 #[derive(Debug)]
 pub(crate) struct GuardedStream<T> {
     inner: T,
-    _slot: Slot,
+    slot: Slot,
+    /// Who is downloading, for the log.
+    peer: IpAddr,
     /// Set from the first blocked write until the next completed flush.
     progress: Option<Progress>,
     progress_window: Duration,
@@ -340,6 +365,7 @@ impl<T> GuardedStream<T> {
         });
         while progress.deadline.as_mut().poll(context).is_ready() {
             if progress.bytes < self.progress_bytes {
+                self.slot.gate.note(self.peer, STALLED);
                 return Poll::Ready(Err(io::ErrorKind::TimedOut.into()));
             }
             progress.bytes = 0;

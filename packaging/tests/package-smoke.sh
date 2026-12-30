@@ -76,12 +76,15 @@ expected=(
     "$package_root/bin"
     "$package_root/config"
     "$package_root/packaging"
+    "$package_root/packaging/logrotate"
     "$package_root/packaging/lxc"
     "$package_root/packaging/systemd"
     "$package_root/docs"
     "$package_root/bin/mecfeedmcp"
     "$package_root/bin/mecfeed-serve"
     "$package_root/config/feed.json.example"
+    "$package_root/packaging/logrotate/mecfeedmcp-audit"
+    "$package_root/packaging/logrotate/mecfeed-serve-audit"
     "$package_root/packaging/lxc/install.sh"
     "$package_root/packaging/systemd/mecfeedmcp.service"
     "$package_root/packaging/systemd/mecfeed-serve.service"
@@ -208,6 +211,13 @@ fresh_pub="$fresh_root/etc/mecfeed-serve/snapshot-signing.pub"
 [[ $("$fresh_root/usr/local/bin/mecfeedmcp" --snapshot-signing-key-file "$fresh_key" \
     --print-snapshot-signing-public-key 2>/dev/null) == "$(cat "$fresh_pub")" ]] || exit 1
 grep -Fq "5. Snapshot signing public key" "$fresh_output"
+fragments=(mecfeedmcp-audit mecfeed-serve-audit)
+packaged_fragments="$work_dir/$package_root/packaging/logrotate"
+for fragment in "${fragments[@]}"; do
+    cmp -s "$packaged_fragments/$fragment" "$fresh_root/etc/logrotate.d/$fragment" \
+        || { printf '%s\n' "fresh install lacks logrotate fragment $fragment" >&2; exit 1; }
+    [[ $(stat -c %a "$fresh_root/etc/logrotate.d/$fragment") == 644 ]] || exit 1
+done
 
 stage_root="$work_dir/stage-root"
 mkdir -p "$stage_root/etc/mecfeedmcp" "$stage_root/var/lib/mecfeedmcp" \
@@ -291,6 +301,22 @@ if grep -Eq -- 'lacks --clients-file|lacks --trusted-snapshot-key' "$work_dir/an
     exit 1
 fi
 rm -r "$mcp_dropin_dir" "$serve_dropin_dir"
+
+# An edited logrotate fragment is kept until the operator forces the packaged one.
+for fragment in "${fragments[@]}"; do
+    printf '%s\n' 'custom fragment' >"$stage_root/etc/logrotate.d/$fragment"
+done
+stage_install >"$work_dir/fragment-kept.out" 2>&1
+for fragment in "${fragments[@]}"; do
+    [[ $(<"$stage_root/etc/logrotate.d/$fragment") == 'custom fragment' ]] \
+        || { printf '%s\n' "reinstall overwrote edited $fragment" >&2; exit 1; }
+    grep -Fqx "preserving customized logrotate fragment: $stage_root/etc/logrotate.d/$fragment" "$work_dir/fragment-kept.out"
+done
+MECFEEDMCP_FORCE_UNIT=1 stage_install >/dev/null 2>&1
+for fragment in "${fragments[@]}"; do
+    cmp -s "$packaged_fragments/$fragment" "$stage_root/etc/logrotate.d/$fragment" \
+        || { printf '%s\n' "force did not replace $fragment" >&2; exit 1; }
+done
 
 # A retained matching .pub is normalized to 0644 (staged mode cannot chown).
 chmod 0600 "$stage_pub"
@@ -380,6 +406,22 @@ if MECFEEDMCP_INSTALL_ROOT="$pub_unsafe_root" \
 fi
 printf '%s\n' hmac-sentinel | cmp -s - "$sentinel_dir/hmac"
 [[ $(stat -c %a "$sentinel_dir/hmac") == 644 ]] || exit 1
+
+for fragment in "${fragments[@]}"; do
+    fragment_unsafe_root="$work_dir/unsafe-$fragment-root"
+    mkdir -p "$fragment_unsafe_root/etc/logrotate.d"
+    ln -s "$sentinel_dir/hmac" "$fragment_unsafe_root/etc/logrotate.d/$fragment"
+    if MECFEEDMCP_INSTALL_ROOT="$fragment_unsafe_root" \
+        MECFEEDMCP_INSTALL_SKIP_USER=1 \
+        MECFEEDMCP_INSTALL_SKIP_SYSTEMD_RELOAD=1 \
+        MECFEEDMCP_INSTALL_SKIP_RUNTIME_DEPS=1 \
+        "$installer" >/dev/null 2>&1; then
+        printf '%s\n' "installer accepted an unsafe $fragment destination" >&2
+        exit 1
+    fi
+    printf '%s\n' hmac-sentinel | cmp -s - "$sentinel_dir/hmac"
+    [[ ! -e "$fragment_unsafe_root/usr/local/bin/mecfeedmcp" ]] || exit 1
+done
 
 parent_unsafe_root="$work_dir/parent-unsafe-root"
 parent_sentinel_dir="$work_dir/parent-sentinels"

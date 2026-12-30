@@ -169,7 +169,7 @@ build_dir=$(mktemp -d)
 trap cleanup EXIT
 stage_dir="$build_dir/$package_root"
 mkdir -p "$stage_dir/bin" "$stage_dir/config" "$stage_dir/packaging/lxc" \
-    "$stage_dir/packaging/systemd" "$stage_dir/docs"
+    "$stage_dir/packaging/systemd" "$stage_dir/packaging/logrotate" "$stage_dir/docs"
 
 install -m 0755 target/release/mecfeedmcp "$stage_dir/bin/mecfeedmcp"
 install -m 0755 target/release/mecfeed-serve "$stage_dir/bin/mecfeed-serve"
@@ -185,6 +185,8 @@ install -m 0644 packaging/systemd/mecfeedmcp.tmpfiles "$stage_dir/packaging/syst
 # `docs/operations.md` links to this from inside the archive, so a tarball
 # without it ships a dead link at the one place an operator is told to look.
 install -m 0644 packaging/systemd/mecfeedmcp-tunnel.service.example "$stage_dir/packaging/systemd/mecfeedmcp-tunnel.service.example"
+install -m 0644 packaging/logrotate/mecfeedmcp-audit "$stage_dir/packaging/logrotate/mecfeedmcp-audit"
+install -m 0644 packaging/logrotate/mecfeed-serve-audit "$stage_dir/packaging/logrotate/mecfeed-serve-audit"
 install -m 0644 LICENSE SECURITY.md "$stage_dir/"
 install -m 0644 docs/operations.md "$stage_dir/docs/operations.md"
 
@@ -329,6 +331,7 @@ in place first. See \`docs/operations.md\`.
 | \`bin/mecfeedmcp\` | the server binary |
 | \`packaging/lxc/install.sh\` | installer; run as root |
 | \`packaging/systemd/\` | unit, sysusers, tmpfiles, tunnel example |
+| \`packaging/logrotate/\` | audit log rotation, installed to \`/etc/logrotate.d/\` |
 | \`config/feed.json.example\` | configuration template |
 | \`docs/operations.md\` | **start here** — install layout, tokens, egress, deployment |
 | \`BUILD-INFO\`, \`SBOM.cdx.json\` | provenance |

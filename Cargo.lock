@@ -1415,6 +1415,7 @@ dependencies = [
  "ipnet",
  "libc",
  "mecfeedmcp-core",
+ "mecmcp-audit",
  "rcgen",
  "rustls",
  "serde",
@@ -1426,7 +1427,6 @@ dependencies = [
  "tokio-rustls",
  "tower",
  "tracing",
- "tracing-subscriber",
 ]
 
 [[package]]

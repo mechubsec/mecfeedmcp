@@ -19,9 +19,11 @@ ExecStart=/usr/local/bin/mecfeed-serve \
     --snapshot-dir /var/lib/mecfeed-snapshots \
     --feed-config ${CREDENTIALS_DIRECTORY}/feed.json \
     --trusted-snapshot-key /etc/mecfeed-serve/snapshot-signing.pub \
+    --audit-format json \
+    --audit-log-file ${STATE_DIRECTORY}/audit.jsonl \
     --clients-file ${CREDENTIALS_DIRECTORY}/clients.json
 ExecReload=/bin/kill -HUP $MAINPID
-# SIGHUP is the TLS reload path; restart if it arrives before the handler is installed.
+# SIGHUP reloads TLS and reopens the access log; restart if it arrives before the handler is installed.
 Restart=always
 RestartSec=5s
 TimeoutStopSec=30s

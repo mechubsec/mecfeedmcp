@@ -4,14 +4,16 @@
 #![forbid(unsafe_code)]
 #![warn(missing_docs)]
 
+mod access;
 mod clients;
 mod limits;
 mod snapshots;
 mod tls;
 
+use access::{Feed, Identity, Reason, Served};
 use anyhow::{Context, Result};
 use axum::{
-    Router,
+    Extension, Router,
     body::Body,
     extract::{ConnectInfo, Path, Request, State},
     http::{HeaderMap, HeaderValue, Method, StatusCode, header},
@@ -28,6 +30,7 @@ use limits::{Gate, ServeLimits};
 use mecfeedmcp_core::{
     FeedFormat, IndicatorKind, Limits, Policy, PublicKey, TrustedKeys, render_feed,
 };
+use mecmcp_audit::{AuditConfig, AuditFormat};
 use rustls::pki_types::{CertificateDer, pem::PemObject};
 use serde::{Deserialize, de::IgnoredAny};
 use sha2::{Digest, Sha256};
@@ -104,6 +107,14 @@ struct Args {
     /// Print the SHA-256 of the first certificate in a PEM file (for `cert_sha256`), then exit.
     #[arg(long, value_name = "PEM")]
     print_cert_fingerprint: Option<PathBuf>,
+
+    /// Also append the audit (access) lines, as JSON, to this file. SIGHUP reopens it.
+    #[arg(long, value_name = "PATH")]
+    audit_log_file: Option<PathBuf>,
+
+    /// Format of the log on stderr.
+    #[arg(long, value_name = "FORMAT", default_value = "text", value_parser = ["text", "json"])]
+    audit_format: String,
 }
 
 /// The slice of feed.json that serve needs. MCP-only keys are accepted but not
@@ -202,13 +213,6 @@ struct App {
 
 #[tokio::main]
 async fn main() -> Result<()> {
-    tracing_subscriber::fmt()
-        .with_env_filter(
-            tracing_subscriber::EnvFilter::try_from_default_env()
-                .unwrap_or_else(|_| tracing_subscriber::EnvFilter::new("info")),
-        )
-        .init();
-
     let args = Args::parse();
     let provider = rustls::crypto::aws_lc_rs::default_provider();
     if args.generate_basic_password {
@@ -224,6 +228,17 @@ async fn main() -> Result<()> {
     // Installed before any file is read: an early SIGHUP waits here instead of ending the process.
     let mut hangup =
         signal(SignalKind::hangup()).context("installing the TLS reload signal handler")?;
+    let audit_sink = mecmcp_audit::init_tracing(&AuditConfig {
+        format: AuditFormat::parse(&args.audit_format),
+        audit_log_file: args.audit_log_file.clone(),
+        redaction: None,
+        journald: false,
+        otel: None,
+    })
+    .with_context(|| match &args.audit_log_file {
+        Some(path) => format!("opening the audit log {}", path.display()),
+        None => "setting up logging".to_string(),
+    })?;
     let (Some(tls_cert), Some(tls_key), Some(feed_config), Some(snapshot_dir)) = (
         args.tls_cert.clone(),
         args.tls_key.clone(),
@@ -275,6 +290,17 @@ async fn main() -> Result<()> {
     let reloadable = tls.clone();
     tokio::spawn(async move {
         while hangup.recv().await.is_some() {
+            // Log rotation and certificate renewal share the signal; neither may stop the other.
+            if let Some(sink) = &audit_sink {
+                match sink.reopen() {
+                    Ok(()) => tracing::info!("audit log reopened"),
+                    Err(error) => tracing::error!(
+                        %error,
+                        path = %sink.path().display(),
+                        "audit log reopen failed; still writing to the old file"
+                    ),
+                }
+            }
             match load_tls() {
                 Ok(config) => {
                     reloadable.reload_from_config(config);
@@ -358,7 +384,7 @@ fn cert_fingerprint(path: &std::path::Path) -> Result<String> {
 async fn healthz(method: Method) -> Response {
     match method {
         Method::GET | Method::HEAD => StatusCode::OK.into_response(),
-        _ => StatusCode::METHOD_NOT_ALLOWED.into_response(),
+        _ => (StatusCode::METHOD_NOT_ALLOWED, Extension(Reason("method"))).into_response(),
     }
 }
 
@@ -370,7 +396,7 @@ async fn require_allowed_client(
     next: Next,
 ) -> Response {
     if !app.gate.allows(addr.ip()) {
-        return StatusCode::FORBIDDEN.into_response();
+        return (StatusCode::FORBIDDEN, Extension(Reason("cidr"))).into_response();
     }
     next.run(request).await
 }
@@ -416,49 +442,62 @@ async fn close_old_connection(
 const BASIC_CHALLENGE: &str = "Basic realm=\"mecfeed\", charset=\"UTF-8\"";
 
 /// Feed-route client authentication. Runs before the format and kind are parsed,
-/// so an unauthenticated caller learns nothing about which feeds exist.
+/// so an unauthenticated caller learns nothing about which feeds exist. It also
+/// tells the access log which feed was asked for and by whom.
 async fn require_client(
     State(app): State<App>,
-    ConnectInfo(addr): ConnectInfo<SocketAddr>,
     Path((format, kind)): Path<(String, String)>,
     request: Request,
     next: Next,
 ) -> Response {
-    let Some(clients) = &app.clients else {
-        return next.run(request).await;
-    };
     let feed = format!("{format}/{kind}");
-    let peer = request
-        .extensions()
-        .get::<tls::PeerCert>()
-        .and_then(|peer| peer.0);
-    match clients.authorize(
-        peer.as_ref(),
-        request.headers().get(header::AUTHORIZATION),
-        &feed,
-    ) {
-        Ok(_) => next.run(request).await,
-        Err(denial) => {
-            tracing::info!(
-                client_ip = %addr.ip(),
-                client = denial.client().unwrap_or(""),
-                reason = denial.reason(),
-                "feed request denied"
-            );
-            if matches!(denial, Denial::FeedNotAllowed { .. }) {
-                StatusCode::FORBIDDEN.into_response()
-            } else {
-                (
-                    StatusCode::UNAUTHORIZED,
-                    [(
-                        header::WWW_AUTHENTICATE,
-                        HeaderValue::from_static(BASIC_CHALLENGE),
-                    )],
-                )
-                    .into_response()
+    // Only tokens that parse reach the log.
+    let known = parse_format(&format).is_some() && parse_kind(&kind).is_some();
+    let label = known.then(|| Feed(feed.clone()));
+    let mut identity = Identity::default();
+    let mut response = match &app.clients {
+        None => next.run(request).await,
+        Some(clients) => {
+            let peer = request
+                .extensions()
+                .get::<tls::PeerCert>()
+                .and_then(|peer| peer.0);
+            let authorization = request.headers().get(header::AUTHORIZATION);
+            match clients.authorize(peer.as_ref(), authorization, &feed) {
+                Ok((caller, mechanism)) => {
+                    identity = Identity {
+                        caller,
+                        mechanism: Some(mechanism),
+                    };
+                    next.run(request).await
+                }
+                Err(denial) => {
+                    identity.caller = denial.client().unwrap_or_default().to_string();
+                    let reason = Extension(Reason(denial.reason()));
+                    if let Denial::FeedNotAllowed { mechanism, .. } = denial {
+                        identity.mechanism = Some(mechanism);
+                        (StatusCode::FORBIDDEN, reason).into_response()
+                    } else {
+                        (
+                            StatusCode::UNAUTHORIZED,
+                            [(
+                                header::WWW_AUTHENTICATE,
+                                HeaderValue::from_static(BASIC_CHALLENGE),
+                            )],
+                            reason,
+                        )
+                            .into_response()
+                    }
+                }
             }
         }
+    };
+    let extensions = response.extensions_mut();
+    extensions.insert(identity);
+    if let Some(label) = label {
+        extensions.insert(label);
     }
+    response
 }
 
 fn router(app: App) -> Router {
@@ -468,18 +507,28 @@ fn router(app: App) -> Router {
         // Only the feed route above is covered; routes added after it are not.
         .route_layer(middleware::from_fn_with_state(app.clone(), require_client))
         .route("/healthz", any(healthz))
-        .fallback(|| async { StatusCode::NOT_FOUND })
-        // A later layer wraps an earlier one: the CIDR gate runs before the rate.
+        .fallback(|| async { not_found("not-found") })
+        // A later layer wraps an earlier one: the CIDR gate runs before the rate,
+        // and the access log sees what both of them answer.
         .layer(middleware::from_fn_with_state(app.clone(), require_rate))
         .layer(middleware::from_fn_with_state(
             app.clone(),
             require_allowed_client,
         ))
+        .layer(middleware::from_fn(access::log))
         .layer(middleware::from_fn_with_state(
             reuse_limit,
             close_old_connection,
         ))
         .with_state(app)
+}
+
+fn not_found(reason: &'static str) -> Response {
+    (StatusCode::NOT_FOUND, Extension(Reason(reason))).into_response()
+}
+
+fn unavailable(reason: &'static str) -> Response {
+    (StatusCode::SERVICE_UNAVAILABLE, Extension(Reason(reason))).into_response()
 }
 
 fn hex(bytes: &[u8]) -> String {
@@ -577,24 +626,25 @@ async fn feed(
         return (
             StatusCode::METHOD_NOT_ALLOWED,
             [(header::ALLOW, HeaderValue::from_static("GET, HEAD"))],
+            Extension(Reason("method")),
         )
             .into_response();
     }
     let (Some(format), Some(kind)) = (parse_format(&format_token), parse_kind(&kind_token)) else {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found("not-found");
     };
     if !format.supports(kind) {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found("not-found");
     }
     let loaded = match verified(&app).await {
         Ok(loaded) => loaded,
         Err(error) => {
             tracing::error!(error = %format!("{error:#}"), "snapshot set does not verify");
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            return unavailable("not-verified");
         }
     };
     let Some(latest) = loaded.versions.latest() else {
-        return StatusCode::NOT_FOUND.into_response();
+        return not_found("no-snapshot");
     };
     let Some(now) = SystemTime::now()
         .duration_since(UNIX_EPOCH)
@@ -602,7 +652,7 @@ async fn feed(
         .and_then(|elapsed| i64::try_from(elapsed.as_secs()).ok())
     else {
         tracing::error!("system clock is before the epoch or out of range");
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return unavailable("clock");
     };
     // render_feed rejects a document holding any expired entry and nothing
     // sweeps the log, so entries must expire on their own at serve time.
@@ -616,19 +666,24 @@ async fn feed(
         Ok(body) => body,
         Err(error) => {
             tracing::error!(%error, "feed does not render");
-            return StatusCode::SERVICE_UNAVAILABLE.into_response();
+            return unavailable("render");
         }
     };
     let digest = Sha256::digest(body.as_bytes());
     let etag = format!("\"sha256-{}\"", hex(&digest));
     let Ok(etag_value) = HeaderValue::from_str(&etag) else {
-        return StatusCode::SERVICE_UNAVAILABLE.into_response();
+        return unavailable("render");
     };
     let cache_control = (header::CACHE_CONTROL, HeaderValue::from_static("no-cache"));
+    let served = Extension(Served {
+        version: latest.manifest().number(),
+        digest: latest.manifest().digest().to_string(),
+    });
     if etag_matches(&headers, &etag) {
         return (
             StatusCode::NOT_MODIFIED,
             [(header::ETAG, etag_value), cache_control],
+            served,
         )
             .into_response();
     }
@@ -647,6 +702,7 @@ async fn feed(
             (header::ETAG, etag_value),
             cache_control,
         ],
+        served,
         body,
     )
         .into_response()
@@ -1131,49 +1187,347 @@ mod tests {
         assert_eq!(status, StatusCode::OK);
     }
 
-    #[tokio::test]
-    async fn a_denied_request_never_logs_the_password() {
-        use std::sync::{Arc, Mutex};
-        #[derive(Clone, Default)]
-        struct Captured(Arc<Mutex<Vec<u8>>>);
-        impl std::io::Write for Captured {
-            fn write(&mut self, bytes: &[u8]) -> std::io::Result<usize> {
-                self.0.lock().expect("log buffer").extend_from_slice(bytes);
-                Ok(bytes.len())
-            }
-            fn flush(&mut self) -> std::io::Result<()> {
-                Ok(())
-            }
+    /// Run `work` on this thread and return everything it logged.
+    fn captured(work: impl Future<Output = ()>) -> String {
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .expect("runtime");
+        mecmcp_audit::testutil::run_with_capture(|| runtime.block_on(work))
+    }
+
+    fn audit_lines(logs: &str) -> Vec<&str> {
+        logs.lines()
+            .filter(|line| line.contains(" audit: "))
+            .collect()
+    }
+
+    /// Assert that `line` holds each `key=value` of `fields` exactly.
+    fn assert_fields(line: &str, fields: &str) {
+        for field in fields.split(' ') {
+            assert!(
+                line.split(' ').any(|found| found == field),
+                "no {field:?} in {line}"
+            );
         }
-        let captured = Captured::default();
-        let writer = captured.clone();
-        let subscriber = tracing_subscriber::fmt()
-            .with_writer(move || writer.clone())
-            .with_max_level(tracing::Level::INFO)
-            .finish();
-        // Global, not scoped: a scoped default races other tests' callsite registration and flakes.
-        tracing::subscriber::set_global_default(subscriber)
-            .expect("only this test installs a subscriber");
+    }
+
+    const PINNED: [u8; 32] = [7; 32];
+
+    /// A Basic client and a certificate client; `peer` is what the handshake presented.
+    fn app_with_both(dir: &Path, peer: Option<[u8; 32]>) -> axum::Router {
+        let json = format!(
+            r#"{{"version":1,"clients":[
+                {{"name":"panosvm","basic_sha256":"{}","feeds":["panos-edl/address"]}},
+                {{"name":"vsrx-ci","cert_sha256":"{}","feeds":["panos-edl/address"]}}
+            ]}}"#,
+            hex(&Sha256::digest(PANOS_PASSWORD.as_bytes())),
+            hex(&PINNED),
+        );
+        router(App {
+            snapshot_dir: dir.to_path_buf(),
+            gate: loopback_gate(),
+            policy: empty_policy(),
+            trusted: trusted(&[&test_key(1)]),
+            clients: Some(std::sync::Arc::new(
+                crate::clients::Clients::from_json(json.as_bytes()).expect("clients"),
+            )),
+            reload: std::sync::Arc::default(),
+            cache: std::sync::Arc::default(),
+        })
+        .layer(axum::Extension(crate::tls::PeerCert(peer)))
+        .layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
+    }
+
+    /// The single audit line one request writes.
+    fn one_line(app: &axum::Router, method: Method, uri: &str, auth: Option<&str>) -> String {
+        let logs = captured(async {
+            send_as(app, method, uri, auth).await;
+        });
+        let lines = audit_lines(&logs);
+        assert_eq!(lines.len(), 1, "{uri}: {logs}");
+        lines[0].to_string()
+    }
+
+    #[test]
+    fn a_served_feed_is_logged_with_its_version() {
         let dir = one_version_dir();
-        let wrong = basic_header("panosvm", "wrong-password-value");
-        let (status, headers, body) = send_as(
-            &app_with_clients(dir.path()),
-            Method::GET,
-            "/feeds/panos-edl/address",
-            Some(&wrong),
-        )
-        .await;
-        assert_eq!(status, StatusCode::UNAUTHORIZED);
-        let logs = String::from_utf8(captured.0.lock().expect("log buffer").clone()).expect("utf8");
-        assert!(logs.contains("bad-password"), "{logs}");
-        for haystack in [
-            logs.as_str(),
-            &format!("{headers:?}"),
-            &String::from_utf8_lossy(&body),
-        ] {
-            assert!(!haystack.contains("wrong-password-value"));
-            assert!(!haystack.contains(&wrong));
+        let digest = feed_document_digest(dir.path(), 1);
+        let app = app_with_both(dir.path(), None);
+        let good = basic_header("panosvm", PANOS_PASSWORD);
+        let uri = "/feeds/panos-edl/address";
+        let line = one_line(&app, Method::GET, uri, Some(&good));
+        assert_fields(
+            &line,
+            "tool=mecfeed-serve action=read caller=panosvm identity_mechanism=basic \
+             authorization=allowed result=ok reason= client_ip=127.0.0.1 method=GET \
+             feed=panos-edl/address status=200 version=1 bytes=16",
+        );
+        assert_fields(&line, &format!("snapshot_digest={digest}"));
+        assert!(line.contains(" duration_ms="), "{line}");
+        let line = one_line(&app, Method::HEAD, uri, Some(&good));
+        assert_fields(&line, "status=200 method=HEAD bytes=0 version=1");
+
+        // 304: the same identity and snapshot, and no body.
+        let logs = captured(async {
+            let request = Request::get(uri)
+                .header(header::AUTHORIZATION, &good)
+                .header(header::IF_NONE_MATCH, "*")
+                .body(Body::empty())
+                .expect("request");
+            let response = app.clone().oneshot(request).await.expect("response");
+            assert_eq!(response.status(), StatusCode::NOT_MODIFIED);
+        });
+        let lines = audit_lines(&logs);
+        assert_eq!(lines.len(), 1, "{logs}");
+        assert_fields(
+            lines[0],
+            "caller=panosvm identity_mechanism=basic authorization=allowed result=ok reason= \
+             feed=panos-edl/address status=304 version=1 bytes=0",
+        );
+        assert_fields(lines[0], &format!("snapshot_digest={digest}"));
+    }
+
+    #[test]
+    fn a_certificate_client_is_logged_as_one() {
+        let dir = one_version_dir();
+        let app = app_with_both(dir.path(), Some(PINNED));
+        let line = one_line(&app, Method::GET, "/feeds/panos-edl/address", None);
+        assert_fields(
+            &line,
+            "caller=vsrx-ci identity_mechanism=client-cert authorization=allowed status=200",
+        );
+        // Both identities could be served; the certificate decides.
+        let good = basic_header("panosvm", PANOS_PASSWORD);
+        let line = one_line(&app, Method::GET, "/feeds/panos-edl/address", Some(&good));
+        assert_fields(&line, "caller=vsrx-ci identity_mechanism=client-cert");
+        let line = one_line(&app, Method::GET, "/feeds/panos-edl/domain", None);
+        assert_fields(
+            &line,
+            "caller=vsrx-ci identity_mechanism=client-cert authorization=denied result=denied \
+             reason=feed-not-allowed feed=panos-edl/domain status=403",
+        );
+    }
+
+    #[test]
+    fn each_refusal_and_error_writes_one_line_without_a_version() {
+        let dir = one_version_dir();
+        let unsigned = one_version_dir();
+        std::fs::remove_file(sig_path(unsigned.path(), 1)).expect("remove");
+        let empty = tempfile::tempdir().expect("tempdir");
+        let app = app_with_both(dir.path(), None);
+        let other_cert = app_with_both(dir.path(), Some([9; 32]));
+        let unsigned = app_with_both(unsigned.path(), None);
+        let empty = app_with_both(empty.path(), None);
+        let anonymous = app_for_peer(dir.path(), [127, 0, 0, 1]);
+        let outsider = app_for_peer(dir.path(), [8, 8, 8, 8]);
+        let good = basic_header("panosvm", PANOS_PASSWORD);
+        let wrong = basic_header("panosvm", "wrong");
+        let unknown = basic_header("nobody", PANOS_PASSWORD);
+        let (good, wrong, unknown) = (
+            Some(good.as_str()),
+            Some(wrong.as_str()),
+            Some(unknown.as_str()),
+        );
+        let address = "/feeds/panos-edl/address";
+        let cases = [
+            (
+                &app,
+                Method::GET,
+                address,
+                None,
+                "caller= identity_mechanism=none authorization=denied result=denied \
+              reason=no-credentials feed=panos-edl/address status=401",
+            ),
+            (
+                &app,
+                Method::GET,
+                address,
+                unknown,
+                "caller= identity_mechanism=none authorization=denied result=denied \
+              reason=unknown-user feed=panos-edl/address status=401",
+            ),
+            (
+                &app,
+                Method::GET,
+                address,
+                wrong,
+                "caller=panosvm identity_mechanism=none authorization=denied result=denied \
+              reason=bad-password feed=panos-edl/address status=401",
+            ),
+            (
+                &other_cert,
+                Method::GET,
+                address,
+                None,
+                "caller= identity_mechanism=none authorization=denied result=denied \
+              reason=cert-not-listed feed=panos-edl/address status=401",
+            ),
+            (
+                &app,
+                Method::GET,
+                "/feeds/panos-edl/domain",
+                good,
+                "caller=panosvm identity_mechanism=basic authorization=denied result=denied \
+              reason=feed-not-allowed feed=panos-edl/domain status=403",
+            ),
+            (
+                &outsider,
+                Method::GET,
+                address,
+                None,
+                "caller= identity_mechanism=none authorization=denied result=denied \
+              reason=cidr feed=other status=403",
+            ),
+            (
+                &app,
+                Method::GET,
+                "/feeds/nope/nothing",
+                None,
+                "authorization=denied reason=no-credentials feed=other status=401",
+            ),
+            (
+                &anonymous,
+                Method::GET,
+                "/feeds/nope/nothing",
+                None,
+                "caller= identity_mechanism=none authorization=no_auth result=error \
+              reason=not-found feed=other status=404",
+            ),
+            (
+                &anonymous,
+                Method::GET,
+                "/feeds/junos-dynamic-address/domain",
+                None,
+                "result=error reason=not-found feed=junos-dynamic-address/domain status=404",
+            ),
+            (
+                &anonymous,
+                Method::GET,
+                "/nope",
+                None,
+                "authorization=no_auth result=error reason=not-found feed=other status=404",
+            ),
+            (
+                &app,
+                Method::POST,
+                address,
+                good,
+                "caller=panosvm identity_mechanism=basic authorization=allowed result=error \
+              reason=method method=other feed=panos-edl/address status=405",
+            ),
+            (
+                &anonymous,
+                Method::POST,
+                "/healthz",
+                None,
+                "authorization=no_auth result=error reason=method feed=other status=405",
+            ),
+            (
+                &unsigned,
+                Method::GET,
+                address,
+                good,
+                "caller=panosvm authorization=allowed result=error reason=not-verified \
+              feed=panos-edl/address status=503",
+            ),
+            (
+                &empty,
+                Method::GET,
+                address,
+                good,
+                "caller=panosvm authorization=allowed result=error reason=no-snapshot \
+              feed=panos-edl/address status=404",
+            ),
+            (
+                &anonymous,
+                Method::GET,
+                address,
+                None,
+                "caller= identity_mechanism=none authorization=no_auth result=ok \
+              feed=panos-edl/address status=200 version=1",
+            ),
+        ];
+        for (app, method, uri, auth, fields) in cases {
+            let line = one_line(app, method, uri, auth);
+            assert_fields(&line, fields);
+            if !fields.contains("status=200") {
+                assert!(!line.contains("version="), "{line}");
+                assert!(!line.contains("snapshot_digest="), "{line}");
+            }
         }
+    }
+
+    #[test]
+    fn secrets_unlisted_names_and_raw_paths_are_never_logged() {
+        let dir = one_version_dir();
+        let app = app_with_both(dir.path(), None);
+        let wrong = basic_header("panosvm", "wrong-password-value");
+        let typed = basic_header("password-as-user-value", "x");
+        let logs = captured(async {
+            for (uri, auth) in [
+                ("/feeds/panos-edl/address?token=query-value", &wrong),
+                ("/feeds/panos-edl/address", &typed),
+                ("/feeds/panos-edl/odd%22%0Apath-value", &wrong),
+                ("/raw-path-value/%2e%2e?q=query-value", &typed),
+            ] {
+                send_as(&app, Method::GET, uri, Some(auth)).await;
+            }
+        });
+        assert_eq!(audit_lines(&logs).len(), 4, "{logs}");
+        for secret in [
+            "wrong-password-value",
+            "password-as-user-value",
+            "query-value",
+            "path-value",
+            "odd",
+            "Basic",
+            &wrong[6..],
+            &typed[6..],
+        ] {
+            assert!(!logs.contains(secret), "{secret} in {logs}");
+        }
+    }
+
+    #[test]
+    fn healthz_writes_nothing_and_a_flood_writes_one_rate_line() {
+        let dir = one_version_dir();
+        let healthy = app_with_clients(dir.path());
+        let logs = captured(async {
+            send_as(&healthy, Method::GET, "/healthz", None).await;
+            send_as(&healthy, Method::HEAD, "/healthz", None).await;
+        });
+        assert_eq!(audit_lines(&logs), Vec::<&str>::new(), "{logs}");
+
+        let (_, limited) = rate_limited(dir.path(), [127, 0, 0, 1]);
+        let logs = captured(async {
+            for _ in 0..10 {
+                send_as(&limited, Method::GET, "/healthz", None).await;
+            }
+        });
+        let lines = audit_lines(&logs);
+        assert_eq!(lines.len(), 1, "{logs}");
+        assert_fields(
+            lines[0],
+            "tool=mecfeed-serve action=read caller= identity_mechanism=none \
+             authorization=denied result=denied reason=rate client_ip=127.0.0.1",
+        );
+    }
+
+    #[test]
+    fn audit_format_is_text_or_json() {
+        use clap::Parser;
+        let with = |value: &'static str| {
+            super::Args::try_parse_from([
+                "mecfeed-serve",
+                "--generate-basic-password",
+                "--audit-format",
+                value,
+            ])
+        };
+        assert!(with("text").is_ok());
+        assert!(with("json").is_ok());
+        assert!(with("yaml").is_err());
     }
 
     #[test]
