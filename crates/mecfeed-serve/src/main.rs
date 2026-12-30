@@ -6,6 +6,8 @@
 
 mod access;
 mod clients;
+#[cfg(any(test, fuzzing))]
+pub mod fuzz;
 mod limits;
 mod snapshots;
 mod tls;
