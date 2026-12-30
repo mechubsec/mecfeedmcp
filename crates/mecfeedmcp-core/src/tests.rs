@@ -844,6 +844,50 @@ fn golden_documents_and_digest_are_stable() {
         .render(FeedFormat::JunosDynamicAddress, IndicatorKind::Domain, NOW)
         .expect_err("junos domain");
     assert!(matches!(err, RenderError::UnsupportedKind { .. }));
+
+    let first_digest = sha256_hex(preimage.as_bytes());
+    publish_one(&mut feed, IndicatorKind::Ip, "1.0.0.1").expect("second");
+    let second = feed.latest().expect("second");
+    let second_content = sha256_hex(canonical_content(second.entries()).as_bytes());
+    let second_preimage = format!("2\n{first_digest}\n{second_content}\n");
+    assert_eq!(second.manifest().parent(), Some(1));
+    assert_eq!(
+        second.manifest().digest(),
+        sha256_hex(second_preimage.as_bytes())
+    );
+}
+
+/// A log holding one version per value, in order.
+fn log_of(values: &[&str]) -> FeedVersions {
+    let mut feed = FeedVersions::open(empty_policy());
+    for value in values {
+        publish_one(&mut feed, IndicatorKind::Ip, value).expect("publish");
+    }
+    feed
+}
+
+#[test]
+fn a_version_imports_only_after_the_parent_it_was_published_on() {
+    let original = log_of(&["1.0.0.1", "1.0.0.2"]);
+    let other = log_of(&["1.0.0.3"]);
+    let mut feed = FeedVersions::open(empty_policy());
+    feed.import_document(other.document(1).expect("other"), NOW)
+        .expect("a valid version 1");
+    assert_eq!(
+        feed.import_document(original.document(2).expect("second"), NOW),
+        Err(VersionError::Digest)
+    );
+}
+
+#[test]
+fn different_histories_have_different_latest_digests() {
+    let left = log_of(&["1.0.0.1", "1.0.0.2"]);
+    let right = log_of(&["1.0.0.2", "1.0.0.1"]);
+    let left = left.latest().expect("left").manifest();
+    let right = right.latest().expect("right").manifest();
+    assert_eq!(left.number(), right.number());
+    assert_eq!(left.content_digest(), right.content_digest());
+    assert_ne!(left.digest(), right.digest());
 }
 
 #[test]

@@ -94,7 +94,7 @@ impl Manifest {
         &self.content_digest
     }
 
-    /// Digest binding the number, parent, and content digest.
+    /// Digest binding the number, the parent's digest, and the content digest.
     #[must_use]
     pub fn digest(&self) -> &str {
         &self.digest
@@ -131,7 +131,7 @@ pub struct SnapshotDocument {
     pub parent: Option<u64>,
     /// Digest of the canonical entry bytes.
     pub content_digest: String,
-    /// Digest binding the number, parent, and content digest.
+    /// Digest binding the number, the parent's digest, and the content digest.
     pub digest: String,
     /// Rows in stored order.
     pub entries: Vec<SnapshotRow>,
@@ -163,7 +163,7 @@ impl PlannedSnapshot {
         &self.manifest.content_digest
     }
 
-    /// Digest binding the number, parent, and content digest.
+    /// Digest binding the number, the parent's digest, and the content digest.
     #[must_use]
     pub fn digest(&self) -> &str {
         &self.manifest.digest
@@ -490,14 +490,14 @@ impl FeedVersions {
     }
 
     fn preview(&self, entries: Vec<FeedIndicator>) -> PlannedSnapshot {
-        let parent = self
-            .snapshots
-            .last()
-            .map(|snapshot| snapshot.manifest.number);
+        let latest = self.snapshots.last().map(|snapshot| &snapshot.manifest);
+        let parent = latest.map(|manifest| manifest.number);
+        let parent_digest = latest.map(|manifest| manifest.digest.as_str());
         let number = parent.unwrap_or(0).checked_add(1).expect("version number");
         let content = canonical_content(&entries);
         let content_digest = sha256_hex(content.as_bytes());
-        let digest = sha256_hex(manifest_preimage(number, parent, &content_digest).as_bytes());
+        let digest =
+            sha256_hex(manifest_preimage(number, parent_digest, &content_digest).as_bytes());
         PlannedSnapshot {
             manifest: Manifest {
                 number,
@@ -539,23 +539,8 @@ impl FeedVersions {
     }
 
     fn push(&mut self, entries: Vec<FeedIndicator>) -> &Snapshot {
-        let parent = self
-            .snapshots
-            .last()
-            .map(|snapshot| snapshot.manifest.number);
-        let number = parent.unwrap_or(0).checked_add(1).expect("version number");
-        let content = canonical_content(&entries);
-        let content_digest = sha256_hex(content.as_bytes());
-        let digest = sha256_hex(manifest_preimage(number, parent, &content_digest).as_bytes());
-        self.snapshots.push(Snapshot {
-            manifest: Manifest {
-                number,
-                parent,
-                content_digest,
-                digest,
-            },
-            entries,
-        });
+        let PlannedSnapshot { manifest, entries } = self.preview(entries);
+        self.snapshots.push(Snapshot { manifest, entries });
         self.snapshots.last().expect("snapshot was just appended")
     }
 }
@@ -584,11 +569,8 @@ pub(crate) fn canonical_content(entries: &[FeedIndicator]) -> String {
     out
 }
 
-fn manifest_preimage(number: u64, parent: Option<u64>, content_digest: &str) -> String {
-    let parent_token = match parent {
-        Some(value) => value.to_string(),
-        None => "-".to_string(),
-    };
+fn manifest_preimage(number: u64, parent_digest: Option<&str>, content_digest: &str) -> String {
+    let parent_token = parent_digest.unwrap_or("-");
     format!("{number}\n{parent_token}\n{content_digest}\n")
 }
 
@@ -634,11 +616,11 @@ fn rows_to_entries(rows: &[SnapshotRow]) -> Vec<FeedIndicator> {
 #[cfg(test)]
 pub(crate) fn testing_digest(
     number: u64,
-    parent: Option<u64>,
+    parent_digest: Option<&str>,
     entries: &[FeedIndicator],
 ) -> (String, String) {
     let content_digest = sha256_hex(canonical_content(entries).as_bytes());
-    let digest = sha256_hex(manifest_preimage(number, parent, &content_digest).as_bytes());
+    let digest = sha256_hex(manifest_preimage(number, parent_digest, &content_digest).as_bytes());
     (content_digest, digest)
 }
 

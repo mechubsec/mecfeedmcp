@@ -1667,6 +1667,27 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn a_changed_older_version_is_refused() {
+        let dir = two_version_dir();
+        let at = now();
+        let mut other = feed_versions();
+        publish(
+            &mut other,
+            at,
+            vec![entry(IndicatorKind::Ip, "1.0.0.9", at, at + DAY)],
+        );
+        std::fs::write(
+            dir.path().join("versions/1/snapshot.json"),
+            serde_json::to_vec(&other.document(1).expect("document")).expect("serialize"),
+        )
+        .expect("write snapshot");
+        assert_eq!(
+            status_of(&app(dir.path())).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
+    #[tokio::test]
     async fn a_bad_historical_signature_is_not_read() {
         let dir = two_version_dir();
         std::fs::write(sig_path(dir.path(), 1), b"garbage").expect("write");
