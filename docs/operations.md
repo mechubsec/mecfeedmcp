@@ -66,24 +66,23 @@ entry. The packaged serve unit reads `feed.json` through
 before this change kept snapshots in `/var/lib/mecfeedmcp/snapshots`. To upgrade, stop
 both services first so no publish lands in the old tree. Re-run the installer with
 `MECFEEDMCP_FORCE_UNIT=1`: both unit files changed, and it otherwise keeps a changed
-unit as customized. The installer creates `/var/lib/mecfeed-snapshots`, so move the
-old tree's contents into it rather than the tree itself:
-
-```sh
-mv /var/lib/mecfeedmcp/snapshots/current /var/lib/mecfeedmcp/snapshots/versions /var/lib/mecfeed-snapshots/
-chown -R mecfeedmcp:mecfeed-serve /var/lib/mecfeed-snapshots
-find /var/lib/mecfeed-snapshots -type d -exec chmod 2750 {} +
-find /var/lib/mecfeed-snapshots -type f -exec chmod 0640 {} +
-```
-
-Then set `snapshot_dir` to `/var/lib/mecfeed-snapshots` in `feed.json` and start both
-services.
+unit as customized. Set
+`snapshot_dir` to `/var/lib/mecfeed-snapshots` in `feed.json`, then follow
+"Upgrading from an earlier build" below: the old snapshots are not accepted.
 
 ## Snapshot signing
 
 Each published version gets `versions/<N>/snapshot.sig`. `mecfeed-serve` serves
 only a current version whose signature verifies against a
-`--trusted-snapshot-key`; there is no unsigned mode.
+`--trusted-snapshot-key`; there is no unsigned mode. Each version's digest includes
+its parent's digest, so the signature on the newest version covers the whole
+history.
+
+The MCP server checks the newest version's signature when it starts, and does not
+start when it is missing, damaged, wrong or from a key it does not trust. It
+trusts its own signing key and each key given with `--trusted-snapshot-key`. Such
+a file is at most mode `0640` and owned by root or the service user. Do not
+name the server's own key there: a key given twice stops the start.
 
 Files: `/var/lib/mecfeedmcp/snapshot-signing.key` (`0600 mecfeedmcp`, never
 leaves the host) and `/etc/mecfeed-serve/snapshot-signing.pub` (`0644 root`).
@@ -132,13 +131,21 @@ mecfeed-serve`) that sets an empty `ExecStart=` and then the full new
 2. Copy serve's current `ExecStart` (from `systemctl cat mecfeed-serve`) into
    the drop-in and add only `--trusted-snapshot-key /etc/mecfeed-serve/<new-name>.pub`,
    then `systemctl daemon-reload` and restart serve.
-3. Copy the MCP unit's current `ExecStart` (from `systemctl cat mecfeedmcp`)
-   into the drop-in and change only `--snapshot-signing-key-file` to the new
-   key, then `systemctl daemon-reload`
-   and restart it.
+3. Save the old public key where the MCP server can read it:
+
+   ```sh
+   pub=$(runuser -u mecfeedmcp -- mecfeedmcp --snapshot-signing-key-file /var/lib/mecfeedmcp/<old-name>.key --print-snapshot-signing-public-key) \
+     && printf '%s\n' "$pub" | install -o root -g mecfeedmcp -m 0640 /dev/stdin /etc/mecfeedmcp/<old-name>.pub
+   ```
+
+   Copy the MCP unit's current `ExecStart` (from `systemctl cat mecfeedmcp`)
+   into the drop-in, change `--snapshot-signing-key-file` to the new key and add
+   `--trusted-snapshot-key /etc/mecfeedmcp/<old-name>.pub`, then
+   `systemctl daemon-reload` and restart it. Without the old public key it does not
+   start, because the newest version is still signed with the old key.
 4. Publish one version.
-5. Remove the old `--trusted-snapshot-key` (drop-in), then
-   `systemctl daemon-reload` and restart serve.
+5. Remove the old key's `--trusted-snapshot-key` from both drop-ins, then
+   `systemctl daemon-reload` and restart both services.
 
 Re-running the installer resets the units to the default key path. Keep the
 rotated key's path in a drop-in, and do not replace the key at the default path
@@ -171,46 +178,63 @@ loopback only).
    and, after the image name,
    `--listen 0.0.0.0:8443`, each `--allow-cidr` it already had, and
    `--trusted-snapshot-key /etc/mecfeed-serve/next.pub`.
-3. Stop the MCP container, replace the key in its state directory (the host
-   path mounted at `/var/lib/mecfeedmcp`), and start it. A plain `cp` as root
-   leaves the key owned by root, and the container cannot read it:
+3. Stop and remove the MCP container. In its state directory (the host path mounted
+   at `/var/lib/mecfeedmcp`), keep the old public key and replace the signing key. A
+   plain `cp` as root leaves the files owned by root, and the container cannot
+   read them:
 
    ```sh
+   sudo install -o 65532 -g 65532 -m 0640 snapshot-signing.pub <state dir>/previous.pub
    sudo install -o 65532 -g 65532 -m 0600 next/snapshot-signing.key <state dir>/snapshot-signing.key
    ```
 
-4. Publish one version.
+   `docker run` it again with its usual options and, after the image name, every
+   argument it already runs with (the image's own are `--transport streamable-http
+   --host 127.0.0.1 --port 30040`) plus
+   `--trusted-snapshot-key /var/lib/mecfeedmcp/previous.pub`.
+4. Publish one version. Then recreate the MCP container without that argument and
+   delete `previous.pub`.
 5. Replace the mounted `snapshot-signing.pub` with `next.pub` (`0644`) and
    recreate serve with the same arguments as before (`--listen`, each
    `--allow-cidr`, and `--client-ca` when it is used), without the extra mount and `--trusted-snapshot-key`. Then
    `sudo rm -r next`.
 
-Upgrading from an unsigned release (systemd/LXC):
+Upgrading from an earlier build. The MCP server and `mecfeed-serve` do not accept
+snapshots written before versions were signed and linked to their parent. Set the
+old ones aside and publish the feed again. `mecfeed-serve` answers 404 until the
+first publish.
+
+With systemd/LXC:
 
 1. `systemctl stop mecfeed-serve mecfeedmcp`
-2. Re-run the installer with `MECFEEDMCP_FORCE_UNIT=1` so both units get the new
-   flags. This also creates the key and the `.pub`. `MECFEEDMCP_FORCE_UNIT=1`
-   overwrites hand-edited unit files: drop-ins in
+2. Re-run the installer with `MECFEEDMCP_FORCE_UNIT=1` so both units get the current
+   flags. This also creates the key and the `.pub` if they are missing.
+   `MECFEEDMCP_FORCE_UNIT=1` overwrites hand-edited unit files: drop-ins in
    `/etc/systemd/system/<unit>.service.d/` survive, direct edits do not. Diff the
    installed units against `packaging/systemd/` first and move local changes into
    drop-ins.
-3. `systemctl start mecfeedmcp mecfeed-serve`
-4. Publish one new version (plan, approve, apply).
+3. Set the old snapshots aside:
 
-Upgrading from an unsigned release (Docker). The serve image now requires the
-mounted `.pub`, so an existing serve container will not start without it:
+   ```sh
+   mkdir -m 0700 /var/lib/mecfeed-snapshots-old
+   mv /var/lib/mecfeed-snapshots/current /var/lib/mecfeed-snapshots/versions /var/lib/mecfeed-snapshots-old/
+   ```
+
+4. `systemctl start mecfeedmcp mecfeed-serve`
+5. Publish the feed again (plan, approve, apply), at most 100 entries per change. A
+   change planned before the upgrade must be planned again.
+
+With Docker:
 
 1. Stop both containers.
-2. Run the new mecfeedmcp image once with `--init-snapshot-signing-key` against
-   the existing state volume, writing `snapshot-signing.pub`, then
-   `chmod 0644` it (as above).
-3. Start mecfeedmcp from the new image.
-4. Start serve from the new image with the `.pub` mounted read-only.
-5. Publish one new version.
-
-Serve answers 503 until that publish (systemd steps 3 to 4, Docker steps 4 to
-5), because older versions have no signature. `rollback_feed` cannot be used to
-publish, because it refuses the current version.
+2. If there is no signing key yet, run the new mecfeedmcp image once with
+   `--init-snapshot-signing-key` against the existing state volume, writing
+   `snapshot-signing.pub`, then `chmod 0644` it (as above). `mecfeed-serve` does not
+   start without the mounted `.pub`.
+3. Move `current` and `versions` out of the host directory mounted at
+   `/var/lib/mecfeed-snapshots`.
+4. Start both containers from the new images, serve with the `.pub` mounted read-only.
+5. Publish the feed again, as above.
 
 Serve verifies once per `current` change and serves from memory. A `.sig`
 changed after that is noticed at the next publish or serve restart.
