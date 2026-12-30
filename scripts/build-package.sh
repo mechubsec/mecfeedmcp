@@ -359,8 +359,9 @@ chmod 0644 "$stage_dir/README.md"
 # worktree lands. A nested checkout carries its own Cargo.lock, which Trivy
 # reports as a second copy of every dependency -- the SBOM assertions below
 # then fail on duplicates that are not in the shipped artifact at all.
+# fuzz/ has its own Cargo.lock and is not shipped.
 trivy filesystem --scanners vuln --format cyclonedx \
-    --skip-dirs target,dist,.git,.worktrees,.claude \
+    --skip-dirs target,dist,.git,.worktrees,.claude,fuzz \
     --output "$stage_dir/SBOM.cdx.json" "$repo_root"
 sbom_tmp="$stage_dir/SBOM.cdx.json.tmp"
 jq '.metadata.component.name = "mecfeedmcp"' "$stage_dir/SBOM.cdx.json" >"$sbom_tmp"
