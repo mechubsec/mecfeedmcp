@@ -9,6 +9,12 @@ use crate::policy::{FeedIndicator, Policy, admit, screen_all, screen_stored};
 use crate::range::IndicatorKind;
 use crate::render::{FeedFormat, RenderError, render_feed};
 
+/// Largest `snapshot.json` that is written or read.
+pub const SNAPSHOT_FILE_MAX_BYTES: usize = 64 * 1024 * 1024;
+
+/// Largest `current` pointer file that is read.
+pub const CURRENT_FILE_MAX_BYTES: usize = 32;
+
 /// Why a version operation failed.
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 pub enum VersionError {

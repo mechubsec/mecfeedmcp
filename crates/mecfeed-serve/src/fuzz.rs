@@ -457,10 +457,14 @@ fn expected_headers(input: &Input, want: &Expected) -> HeaderMap {
             HeaderValue::from_str(value).expect("a fixed header value"),
         );
     };
-    add(
-        header::CONTENT_LENGTH,
-        &counted_length(input, want).to_string(),
-    );
+    // A HEAD 200 announces the length of the document it does not send.
+    let length = match &want.served {
+        Some(feed) if input.method == Method::HEAD && want.status == StatusCode::OK => {
+            known_body(feed).len()
+        }
+        _ => counted_length(input, want),
+    };
+    add(header::CONTENT_LENGTH, &length.to_string());
     if let Some(feed) = &want.served {
         let etag = format!("\"sha256-{}\"", hex(&Sha256::digest(known_body(feed))));
         add(header::ETAG, &etag);

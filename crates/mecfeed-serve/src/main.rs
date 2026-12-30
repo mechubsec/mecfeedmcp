@@ -208,7 +208,7 @@ struct App {
     /// Feed clients; `None` when `--allow-anonymous-feeds` was given.
     clients: Option<Arc<Clients>>,
     /// Serializes reloads so an older load can never overwrite a newer one.
-    reload: Arc<tokio::sync::Mutex<()>>,
+    reload: Arc<tokio::sync::Mutex<LastFailure>>,
     /// Last fully verified load. Readers only ever see a complete, verified set.
     cache: Arc<RwLock<Option<Arc<Loaded>>>>,
 }
@@ -297,7 +297,7 @@ async fn main() -> Result<()> {
                 match sink.reopen() {
                     Ok(()) => tracing::info!("audit log reopened"),
                     Err(error) => tracing::error!(
-                        %error,
+                        error = %log_text(error),
                         path = %sink.path().display(),
                         "audit log reopen failed; still writing to the old file"
                     ),
@@ -309,7 +309,7 @@ async fn main() -> Result<()> {
                     tracing::info!("listener TLS certificate reloaded");
                 }
                 Err(error) => tracing::error!(
-                    error = %format!("{error:#}"),
+                    error = %log_text(format_args!("{error:#}")),
                     "listener TLS reload failed; keeping the previous certificate"
                 ),
             }
@@ -533,6 +533,11 @@ fn unavailable(reason: &'static str) -> Response {
     (StatusCode::SERVICE_UNAVAILABLE, Extension(Reason(reason))).into_response()
 }
 
+/// Error text for one log line: control characters escaped, at most 512 characters.
+fn log_text(error: impl std::fmt::Display) -> String {
+    error.to_string().escape_debug().take(512).collect()
+}
+
 fn hex(bytes: &[u8]) -> String {
     const DIGITS: &[u8; 16] = b"0123456789abcdef";
     bytes
@@ -566,43 +571,88 @@ fn parse_kind(token: &str) -> Option<IndicatorKind> {
     }
 }
 
+/// The `current` value whose load failed last, and when.
+type LastFailure = Option<(Option<u64>, Instant)>;
+
+/// The cached set, when it was loaded for `current`.
+fn cached_for(app: &App, current: Option<u64>) -> Option<Arc<Loaded>> {
+    app.cache
+        .read()
+        .unwrap_or_else(PoisonError::into_inner)
+        .clone()
+        .filter(|loaded| loaded.current == current)
+}
+
 /// Return the verified snapshot set for the current pointer, loading it on a change.
 ///
 /// `Err` means fail closed: the pointer or the log could not be verified.
 async fn verified(app: &App) -> Result<Arc<Loaded>> {
     let dir = app.snapshot_dir.clone();
-    let current = tokio::task::spawn_blocking({
-        let dir = dir.clone();
-        move || snapshots::current_number(&dir)
-    })
-    .await
-    .context("reading current panicked")??;
-    let cached = app
+    let current = tokio::task::spawn_blocking(move || snapshots::current_number(&dir))
+        .await
+        .context("reading current panicked")??;
+    if let Some(loaded) = cached_for(app, current) {
+        return Ok(loaded);
+    }
+    let mut last_failure = Arc::clone(&app.reload).lock_owned().await;
+    let app = app.clone();
+    // The task owns the lock and stores the result, also when the client goes away.
+    tokio::task::spawn_blocking(move || load_current(&app, &mut last_failure))
+        .await
+        .context("loading snapshots panicked")?
+}
+
+/// Load the set `current` names now and cache it. The caller holds the reload lock.
+///
+/// A verified set stays the reference: `current` may not go back, and a newer set
+/// must contain its latest version.
+fn load_current(app: &App, last_failure: &mut LastFailure) -> Result<Arc<Loaded>> {
+    // Read again: another load may have finished while this one waited for the lock.
+    let current = snapshots::current_number(&app.snapshot_dir)?;
+    if let Some(loaded) = cached_for(app, current) {
+        return Ok(loaded);
+    }
+    let previous = app
         .cache
         .read()
         .unwrap_or_else(PoisonError::into_inner)
         .clone();
-    if let Some(loaded) = cached.filter(|loaded| loaded.current == current) {
-        return Ok(loaded);
+    if previous
+        .as_ref()
+        .is_some_and(|loaded| current < loaded.current)
+    {
+        anyhow::bail!("current is behind the version already verified");
     }
-    let _reload = app.reload.lock().await;
-    let cached = app
-        .cache
-        .read()
-        .unwrap_or_else(PoisonError::into_inner)
-        .clone();
-    if let Some(loaded) = cached.filter(|loaded| loaded.current == current) {
-        return Ok(loaded);
+    if last_failure
+        .is_some_and(|(failed, at)| failed == current && at.elapsed() < app.gate.limits.load_retry)
+    {
+        anyhow::bail!("loading this version failed a moment ago; not repeated yet");
     }
-    let policy = app.policy.clone();
-    let trusted = app.trusted.clone();
-    let loaded = Arc::new(
-        tokio::task::spawn_blocking(move || snapshots::load(&dir, policy, &trusted))
-            .await
-            .context("loading snapshots panicked")??,
-    );
-    *app.cache.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(&loaded));
-    Ok(loaded)
+    let loaded =
+        snapshots::load(&app.snapshot_dir, app.policy.clone(), &app.trusted).and_then(|loaded| {
+            let kept = previous
+                .as_ref()
+                .and_then(|previous| previous.versions.latest())
+                .is_none_or(|snapshot| {
+                    let manifest = snapshot.manifest();
+                    loaded
+                        .versions
+                        .document(manifest.number())
+                        .is_some_and(|document| document.digest == manifest.digest())
+                });
+            if !kept {
+                anyhow::bail!("the stored set does not include the version already verified");
+            }
+            Ok(Arc::new(loaded))
+        });
+    match &loaded {
+        Ok(loaded) => {
+            *app.cache.write().unwrap_or_else(PoisonError::into_inner) = Some(Arc::clone(loaded));
+            *last_failure = None;
+        }
+        Err(_) => *last_failure = Some((current, Instant::now())),
+    }
+    loaded
 }
 
 /// RFC 9110 section 13.1.2: `*` or any listed tag, weak comparison.
@@ -641,7 +691,8 @@ async fn feed(
     let loaded = match verified(&app).await {
         Ok(loaded) => loaded,
         Err(error) => {
-            tracing::error!(error = %format!("{error:#}"), "snapshot set does not verify");
+            let error = log_text(format_args!("{error:#}"));
+            tracing::error!(%error, "snapshot set does not verify");
             return unavailable("not-verified");
         }
     };
@@ -667,7 +718,7 @@ async fn feed(
     let body = match render_feed(format, kind, &live, loaded.versions.policy(), now) {
         Ok(body) => body,
         Err(error) => {
-            tracing::error!(%error, "feed does not render");
+            tracing::error!(error = %log_text(error), "feed does not render");
             return unavailable("render");
         }
     };
@@ -689,6 +740,8 @@ async fn feed(
         )
             .into_response();
     }
+    // Stated, so HEAD announces the length GET sends.
+    let length = HeaderValue::from(body.len());
     let body = if method == Method::HEAD {
         Body::empty()
     } else {
@@ -701,6 +754,7 @@ async fn feed(
                 header::CONTENT_TYPE,
                 HeaderValue::from_static("text/plain; charset=utf-8"),
             ),
+            (header::CONTENT_LENGTH, length),
             (header::ETAG, etag_value),
             cache_control,
         ],
@@ -733,7 +787,7 @@ mod tests {
     use std::{
         net::{IpAddr, SocketAddr},
         path::Path,
-        time::{SystemTime, UNIX_EPOCH},
+        time::{Duration, SystemTime, UNIX_EPOCH},
     };
     use tokio::io::{AsyncReadExt, AsyncWriteExt};
     use tower::ServiceExt;
@@ -825,6 +879,11 @@ mod tests {
     }
 
     fn one_version_dir() -> tempfile::TempDir {
+        one_version().0
+    }
+
+    /// A one-version directory and the log it was written from.
+    fn one_version() -> (tempfile::TempDir, FeedVersions) {
         let dir = tempfile::tempdir().expect("tempdir");
         let at = now();
         let mut versions = feed_versions();
@@ -838,7 +897,7 @@ mod tests {
             ],
         );
         write_layout(dir.path(), &versions, 1, 1);
-        dir
+        (dir, versions)
     }
 
     fn app(dir: &Path) -> axum::Router {
@@ -1965,17 +2024,11 @@ mod tests {
 
     #[tokio::test]
     async fn new_current_version_is_served_with_a_new_etag() {
-        let dir = one_version_dir();
+        let (dir, mut versions) = one_version();
         let app = app(dir.path());
         let uri = "/feeds/panos-edl/address";
         let (_, first, _) = send(&app, Method::GET, uri, None).await;
         let at = now();
-        let mut versions = feed_versions();
-        publish(
-            &mut versions,
-            at,
-            vec![entry(IndicatorKind::Ip, "1.0.0.1", at, at + DAY)],
-        );
         publish(
             &mut versions,
             at,
@@ -2222,6 +2275,17 @@ mod tests {
         client: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
         authorization: Option<String>,
     ) -> std::io::Result<String> {
+        tls_request("GET", addr, pki, client, authorization).await
+    }
+
+    /// Ask for the panos-edl address feed over TLS; returns the raw response.
+    async fn tls_request(
+        method: &str,
+        addr: SocketAddr,
+        pki: &Pki,
+        client: Option<(CertificateDer<'static>, PrivateKeyDer<'static>)>,
+        authorization: Option<String>,
+    ) -> std::io::Result<String> {
         let mut roots = rustls::RootCertStore::empty();
         roots.add(pki.ca.der().clone()).expect("root");
         let builder = rustls::ClientConfig::builder_with_provider(std::sync::Arc::new(
@@ -2240,8 +2304,8 @@ mod tests {
         let mut tls = tokio_rustls::TlsConnector::from(std::sync::Arc::new(config))
             .connect(ServerName::try_from("localhost").expect("name"), tcp)
             .await?;
-        let mut request = String::from(
-            "GET /feeds/panos-edl/address HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n",
+        let mut request = format!(
+            "{method} /feeds/panos-edl/address HTTP/1.1\r\nHost: localhost\r\nConnection: close\r\n"
         );
         if let Some(value) = authorization {
             request.push_str(&format!("Authorization: {value}\r\n"));
@@ -2318,5 +2382,195 @@ mod tests {
             .await
             .expect("response");
         assert!(response.starts_with("HTTP/1.1 200"), "{response}");
+    }
+
+    #[tokio::test]
+    async fn head_and_get_send_the_same_length() {
+        let dir = one_version_dir();
+        let pki = Pki::new();
+        let (pinned, _, _, _) = pki.leaf("vsrx-ci", ExtendedKeyUsagePurpose::ClientAuth);
+        let addr = start_tls(dir.path(), &pki, &tls_clients(&pinned)).await;
+        let mut lengths = Vec::new();
+        for method in ["GET", "HEAD"] {
+            let response = tls_request(
+                method,
+                addr,
+                &pki,
+                None,
+                Some(basic_header("panosvm", "pw")),
+            )
+            .await
+            .expect("response");
+            let (head, body) = response.split_once("\r\n\r\n").expect("head and body");
+            assert!(head.starts_with("HTTP/1.1 200"), "{head}");
+            assert_eq!(body.is_empty(), method == "HEAD", "{method}: {body}");
+            let length = head
+                .lines()
+                .find_map(|line| line.strip_prefix("content-length: "))
+                .expect("content-length")
+                .to_string();
+            lengths.push(length);
+        }
+        assert_eq!(lengths, ["16", "16"]);
+    }
+
+    #[test]
+    fn a_refused_snapshot_writes_one_bounded_error_line() {
+        let dir = one_version_dir();
+        let path = dir.path().join("versions/1/snapshot.json");
+        let text = std::fs::read_to_string(&path).expect("read");
+        let kind = format!(r#""kind":"two\nlines{}""#, "x".repeat(4000));
+        let changed = text.replacen(r#""kind":"ip""#, &kind, 1);
+        assert_ne!(changed, text);
+        std::fs::write(&path, changed).expect("write");
+        let app = app(dir.path());
+        let logs = captured(async {
+            assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        });
+        let lines: Vec<&str> = logs.lines().collect();
+        assert_eq!(lines.len(), 2, "{logs}");
+        assert!(lines[0].contains("does not verify"), "{logs}");
+        assert!(lines[0].contains("two\\nlines"), "{logs}");
+        assert!(lines[0].len() < 700, "{}", lines[0].len());
+    }
+
+    /// An app whose failed loads are repeated after `load_retry`.
+    fn retrying_app(dir: &Path, load_retry: Duration) -> App {
+        App {
+            snapshot_dir: dir.to_path_buf(),
+            gate: Gate::new(
+                vec!["127.0.0.0/8".parse().expect("loopback")],
+                ServeLimits {
+                    load_retry,
+                    ..ServeLimits::default()
+                },
+            ),
+            policy: empty_policy(),
+            trusted: trusted(&[&test_key(1)]),
+            clients: None,
+            reload: std::sync::Arc::default(),
+            cache: std::sync::Arc::default(),
+        }
+    }
+
+    fn local(app: App) -> axum::Router {
+        router(app).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
+    }
+
+    #[test]
+    fn a_lower_or_removed_current_is_not_served_after_a_verified_set() {
+        let dir = two_version_dir();
+        let app = app(dir.path());
+        let logs = captured(async {
+            assert_eq!(status_of(&app).await, StatusCode::OK);
+            let newer = dir.path().join("versions/2");
+            let aside = dir.path().join("aside");
+            let current = dir.path().join("current");
+
+            std::fs::rename(&newer, &aside).expect("move");
+            std::fs::write(&current, "1\n").expect("write");
+            assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+
+            std::fs::remove_file(&current).expect("remove");
+            std::fs::rename(dir.path().join("versions"), dir.path().join("kept")).expect("move");
+            assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+
+            std::fs::rename(dir.path().join("kept"), dir.path().join("versions")).expect("move");
+            std::fs::rename(&aside, &newer).expect("move");
+            std::fs::write(&current, "2\n").expect("write");
+            assert_eq!(status_of(&app).await, StatusCode::OK);
+        });
+        let behind = "current is behind the version already verified";
+        assert_eq!(logs.matches(behind).count(), 2, "{logs}");
+    }
+
+    #[tokio::test]
+    async fn a_higher_set_must_contain_the_verified_version() {
+        let dir = one_version_dir();
+        let app = app(dir.path());
+        assert_eq!(status_of(&app).await, StatusCode::OK);
+        let at = now();
+        let mut other = feed_versions();
+        for value in ["1.0.0.8", "1.0.0.9"] {
+            publish(
+                &mut other,
+                at,
+                vec![entry(IndicatorKind::Ip, value, at, at + DAY)],
+            );
+        }
+        write_layout(dir.path(), &other, 2, 2);
+        assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+    }
+
+    #[tokio::test]
+    async fn a_failed_load_waits_before_it_is_repeated() {
+        for (load_retry, after) in [
+            (Duration::from_secs(3600), StatusCode::SERVICE_UNAVAILABLE),
+            (Duration::ZERO, StatusCode::OK),
+        ] {
+            let dir = one_version_dir();
+            let app = local(retrying_app(dir.path(), load_retry));
+            let signature = std::fs::read(sig_path(dir.path(), 1)).expect("read");
+            std::fs::remove_file(sig_path(dir.path(), 1)).expect("remove");
+            assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+            std::fs::write(sig_path(dir.path(), 1), signature).expect("restore");
+            assert_eq!(status_of(&app).await, after, "{load_retry:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_changed_current_is_loaded_at_once() {
+        let (dir, mut versions) = one_version();
+        let app = local(retrying_app(dir.path(), Duration::from_secs(3600)));
+        std::fs::remove_file(sig_path(dir.path(), 1)).expect("remove");
+        assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+        let at = now();
+        publish(
+            &mut versions,
+            at,
+            vec![entry(IndicatorKind::Ip, "1.0.0.3", at, at + DAY)],
+        );
+        write_layout(dir.path(), &versions, 2, 2);
+        assert_eq!(status_of(&app).await, StatusCode::OK);
+    }
+
+    #[test]
+    fn a_dropped_request_leaves_its_load_holding_the_lock() {
+        // One blocking thread, so a task queued on it holds back the ones behind it.
+        let runtime = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .max_blocking_threads(1)
+            .build()
+            .expect("runtime");
+        let dir = one_version_dir();
+        let app = retrying_app(dir.path(), Duration::from_secs(5));
+        runtime.block_on(async {
+            let mut request = Box::pin(super::verified(&app));
+            // First poll: reading `current` is queued, then the blocker behind it.
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("finished early"),
+                () = std::future::ready(()) => {}
+            }
+            let (started, has_started) = std::sync::mpsc::channel();
+            let (release, released) = std::sync::mpsc::channel::<()>();
+            let blocker = tokio::task::spawn_blocking(move || {
+                started.send(()).expect("send");
+                released.recv().expect("release");
+            });
+            has_started.recv().expect("the blocker runs");
+            // Second poll: the load is queued behind the blocker; then the client goes away.
+            tokio::select! {
+                biased;
+                _ = &mut request => panic!("finished early"),
+                () = std::future::ready(()) => {}
+            }
+            drop(request);
+            assert!(app.reload.try_lock().is_err(), "a second load could start");
+            release.send(()).expect("release");
+            blocker.await.expect("blocker");
+            let _reload = app.reload.lock().await;
+            assert!(app.cache.read().expect("cache").is_some(), "not stored");
+        });
     }
 }

@@ -28,8 +28,8 @@ pub use signature::{
     TrustedKeys, encode_signature_file, parse_signature_file, signed_message, signing_input,
 };
 pub use version::{
-    FeedVersions, Manifest, PlannedSnapshot, Snapshot, SnapshotDocument, SnapshotRow, SweepOutcome,
-    VersionError,
+    CURRENT_FILE_MAX_BYTES, FeedVersions, Manifest, PlannedSnapshot, SNAPSHOT_FILE_MAX_BYTES,
+    Snapshot, SnapshotDocument, SnapshotRow, SweepOutcome, VersionError,
 };
 
 /// Crate version from the workspace package.

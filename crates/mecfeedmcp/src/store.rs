@@ -3,16 +3,16 @@
 //! Opening the directory verifies the latest version's signature.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use mecfeedmcp_core::{
-    FeedVersions, Limits, Policy, SIGNATURE_FILE_MAX_BYTES, SIGNATURE_FILE_NAME, SignatureError,
-    SnapshotDocument, TrustedKeys, VersionError, parse_signature_file,
+    CURRENT_FILE_MAX_BYTES, FeedVersions, Limits, Policy, SIGNATURE_FILE_MAX_BYTES,
+    SIGNATURE_FILE_NAME, SNAPSHOT_FILE_MAX_BYTES, SignatureError, SnapshotDocument, TrustedKeys,
+    VersionError, parse_signature_file,
 };
 use rustix::fs::{Mode, OFlags};
-use rustix::io::Errno;
 use thiserror::Error;
 
 /// Why a snapshot directory operation failed.
@@ -39,6 +39,10 @@ pub enum StoreError {
         reason: &'static str,
     },
 }
+
+/// Why the version just past `current` is refused.
+pub const UNFINISHED_REASON: &str =
+    "its publish did not finish; see \"A publish that did not finish\" in docs/operations.md";
 
 /// Open `dir`, creating it when absent, and load a checked log whose latest
 /// version carries a signature by one of the `trusted` keys.
@@ -91,8 +95,11 @@ pub fn write_snapshot_file(
         return Err(StoreError::File);
     }
     fs::create_dir_all(&version_dir).map_err(|_| StoreError::File)?;
-    let published = write_snapshot(&version_dir, document)
-        .and_then(|()| write_signature(&version_dir, signature));
+    // The new directory entries are synced too, so the version is durable before `current` moves.
+    let published = write_snapshot(&version_dir, document, SNAPSHOT_FILE_MAX_BYTES)
+        .and_then(|()| write_signature(&version_dir, signature))
+        .and_then(|()| sync_dir(&dir.join("versions")))
+        .and_then(|()| sync_dir(dir));
     if published.is_err() {
         let _ = fs::remove_dir_all(&version_dir);
     }
@@ -133,6 +140,50 @@ pub fn remove_version(dir: &Path, number: u64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Largest record of the last published version that is read.
+const PUBLISHED_FILE_MAX_BYTES: usize = 128;
+
+/// The number and digest in the record at `path`. `None` when there is no record.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] when the record is not a readable regular file holding
+/// one `N <digest>` line.
+pub fn read_published(path: &Path) -> Result<Option<(u64, String)>, StoreError> {
+    let bytes = match read_capped(path, PUBLISHED_FILE_MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StoreError::File),
+    };
+    let (number, digest) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .and_then(|line| line.split_once(' '))
+        .ok_or(StoreError::File)?;
+    let well_formed = digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit());
+    match number.parse::<u64>() {
+        Ok(number) if number > 0 && well_formed => Ok(Some((number, digest.to_string()))),
+        _ => Err(StoreError::File),
+    }
+}
+
+/// Replace the record at `path`, durably and readable by its owner only.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] when the record cannot be written.
+pub fn write_published(path: &Path, number: u64, digest: &str) -> Result<(), StoreError> {
+    let parent = path.parent().ok_or(StoreError::File)?;
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    // Left behind when a write stopped part way; `write_new` needs the name free.
+    let _ = fs::remove_file(&partial);
+    write_new(&partial, format!("{number} {digest}\n").as_bytes(), 0o600)?;
+    fs::rename(&partial, path).map_err(|_| StoreError::File)?;
+    sync_dir(parent)
+}
+
 fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError> {
     let numbers = version_numbers(dir)?;
     if !numbers.iter().enumerate().all(|(index, number)| {
@@ -145,6 +196,15 @@ fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError>
         return Err(StoreError::Log);
     }
     let current = current_number(dir)?;
+    // Before the documents are read: a stop part way can leave this one incomplete.
+    if let Some(latest) = numbers.last().copied()
+        && current.unwrap_or(0).checked_add(1) == Some(latest)
+    {
+        return Err(StoreError::StoredVersion {
+            version: latest,
+            reason: UNFINISHED_REASON,
+        });
+    }
     // History is verified under the baseline (chain + hard floors) so a new
     // allowlist entry cannot reject old versions; the operator policy then
     // applies to new plans and to render. A recorded broad exception stays
@@ -161,7 +221,11 @@ fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError>
     .map_err(|_| StoreError::Log)?;
     let mut versions = FeedVersions::open(baseline);
     for number in &numbers {
-        let document = read_snapshot(&version_dir(dir, *number)?)?;
+        let document =
+            read_snapshot(&version_dir(dir, *number)?).map_err(|_| StoreError::StoredVersion {
+                version: *number,
+                reason: "snapshot.json is not readable, too large or not valid",
+            })?;
         if document.number != *number {
             return Err(StoreError::Log);
         }
@@ -187,26 +251,14 @@ fn verify_signature(
         version: number,
         reason,
     };
-    let unreadable = "the signature is not a readable regular file";
     let path = version_dir(dir, number)?.join(SIGNATURE_FILE_NAME);
-    // NONBLOCK keeps the open of a FIFO from waiting for a writer.
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = rustix::fs::open(&path, flags, Mode::empty()).map_err(|error| {
-        refused(if error == Errno::NOENT {
-            "the signature is missing"
-        } else {
-            unreadable
+    let bytes = read_capped(&path, SIGNATURE_FILE_MAX_BYTES).map_err(|error| {
+        refused(match error.kind() {
+            ErrorKind::NotFound => "the signature is missing",
+            ErrorKind::FileTooLarge => "the signature is malformed",
+            _ => "the signature is not a readable regular file",
         })
     })?;
-    let file = File::from(file);
-    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
-        return Err(refused(unreadable));
-    }
-    let mut bytes = Vec::new();
-    // One byte past the cap, so an oversized file fails the parse.
-    file.take(SIGNATURE_FILE_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| refused(unreadable))?;
     let signature =
         parse_signature_file(&bytes).map_err(|_| refused("the signature is malformed"))?;
     trusted.verify(digest, &signature).map_err(|error| {
@@ -218,6 +270,24 @@ fn verify_signature(
             _ => "the signature does not verify",
         })
     })
+}
+
+/// The bytes of a regular file of at most `cap` bytes. A symlink is refused and
+/// a FIFO is not waited on.
+fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
+    // NONBLOCK keeps the open of a FIFO from waiting for a writer.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(rustix::fs::open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    // One byte past the cap tells an oversized file from a full one.
+    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > cap {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
 }
 
 fn map_version(error: VersionError, number: u64) -> StoreError {
@@ -277,14 +347,18 @@ fn version_dir(dir: &Path, number: u64) -> Result<PathBuf, StoreError> {
     Ok(versions.join(number.to_string()))
 }
 
-fn write_snapshot(version_dir: &Path, document: &SnapshotDocument) -> Result<(), StoreError> {
+fn write_snapshot(
+    version_dir: &Path,
+    document: &SnapshotDocument,
+    cap: usize,
+) -> Result<(), StoreError> {
     let partial = version_dir.join("snapshot.json.partial");
     let final_path = version_dir.join("snapshot.json");
     if is_symlink(&partial) || is_symlink(&final_path) {
         return Err(StoreError::File);
     }
-    let bytes = serde_json::to_vec(document).map_err(|_| StoreError::File)?;
-    write_new(&partial, &bytes)?;
+    let bytes = encode(document, cap)?;
+    write_new(&partial, &bytes, 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
     let read_back = read_snapshot(version_dir)?;
     if read_back.digest != document.digest || read_back.content_digest != document.content_digest {
@@ -293,39 +367,44 @@ fn write_snapshot(version_dir: &Path, document: &SnapshotDocument) -> Result<(),
     Ok(())
 }
 
-fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument, StoreError> {
-    let path = version_dir.join("snapshot.json");
-    if is_symlink(&path) {
+/// `document` as stored, refused when it is larger than `cap` bytes.
+fn encode(document: &SnapshotDocument, cap: usize) -> Result<Vec<u8>, StoreError> {
+    let bytes = serde_json::to_vec(document).map_err(|_| StoreError::File)?;
+    if bytes.len() > cap {
         return Err(StoreError::File);
     }
-    let mut file = File::open(&path).map_err(|_| StoreError::File)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|_| StoreError::File)?;
+    Ok(bytes)
+}
+
+fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument, StoreError> {
+    let bytes = read_capped(&version_dir.join("snapshot.json"), SNAPSHOT_FILE_MAX_BYTES)
+        .map_err(|_| StoreError::File)?;
     serde_json::from_slice(&bytes).map_err(|_| StoreError::File)
 }
 
 fn write_current(dir: &Path, number: u64) -> Result<(), StoreError> {
     let partial = dir.join("current.next");
     let final_path = dir.join("current");
-    if is_symlink(&partial) || is_symlink(&final_path) {
+    if is_symlink(&final_path) {
         return Err(StoreError::File);
     }
-    write_new(&partial, format!("{number}\n").as_bytes())?;
+    // Left behind when a write stopped part way; `write_new` needs the name free.
+    let _ = fs::remove_file(&partial);
+    write_new(&partial, format!("{number}\n").as_bytes(), 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
     sync_dir(dir)?;
     Ok(())
 }
 
 fn current_number(dir: &Path) -> Result<Option<u64>, StoreError> {
-    let path = dir.join("current");
-    if !path.exists() {
-        return Ok(None);
-    }
-    if is_symlink(&path) {
-        return Err(StoreError::File);
-    }
-    let text = fs::read_to_string(&path).map_err(|_| StoreError::File)?;
-    let text = text.trim();
+    let bytes = match read_capped(&dir.join("current"), CURRENT_FILE_MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StoreError::File),
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| StoreError::File)?
+        .trim();
     if text.is_empty() {
         return Err(StoreError::Log);
     }
@@ -342,12 +421,10 @@ fn write_signature(version_dir: &Path, signature: &[u8]) -> Result<(), StoreErro
     if is_symlink(&partial) || is_symlink(&final_path) {
         return Err(StoreError::File);
     }
-    write_new(&partial, signature)?;
+    write_new(&partial, signature, 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
-    let mut read_back = Vec::new();
-    File::open(&final_path)
-        .and_then(|mut file| file.read_to_end(&mut read_back))
-        .map_err(|_| StoreError::File)?;
+    let read_back =
+        read_capped(&final_path, SIGNATURE_FILE_MAX_BYTES).map_err(|_| StoreError::File)?;
     if read_back != signature || parse_signature_file(&read_back).is_err() {
         return Err(StoreError::File);
     }
@@ -355,11 +432,11 @@ fn write_signature(version_dir: &Path, signature: &[u8]) -> Result<(), StoreErro
     sync_dir(version_dir)
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o640)
+        .mode(mode)
         .open(path)
         .map_err(|_| StoreError::File)?;
     file.write_all(bytes).map_err(|_| StoreError::File)?;
@@ -376,4 +453,61 @@ fn sync_dir(dir: &Path) -> Result<(), StoreError> {
 fn is_symlink(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        ErrorKind, SnapshotDocument, encode, read_capped, read_published, write_published,
+        write_snapshot,
+    };
+
+    fn empty_document() -> SnapshotDocument {
+        SnapshotDocument {
+            number: 1,
+            parent: None,
+            content_digest: String::new(),
+            digest: String::new(),
+            entries: Vec::new(),
+        }
+    }
+
+    #[test]
+    fn a_snapshot_over_the_size_cap_is_not_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(write_snapshot(dir.path(), &empty_document(), 1).is_err());
+        let mut written = std::fs::read_dir(dir.path()).expect("list");
+        assert!(written.next().is_none());
+    }
+
+    #[test]
+    fn a_leftover_record_file_does_not_block_the_next_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.published");
+        std::fs::write(dir.path().join("state.published.partial"), "part").expect("write");
+        let digest = "a".repeat(64);
+        write_published(&path, 1, &digest).expect("written");
+        assert_eq!(
+            read_published(&path).expect("read"),
+            Some((1, digest.clone()))
+        );
+    }
+
+    #[test]
+    fn a_document_over_the_size_cap_is_not_encoded() {
+        let document = empty_document();
+        let size = encode(&document, usize::MAX).expect("no cap").len();
+        assert!(encode(&document, size).is_ok());
+        assert!(encode(&document, size - 1).is_err());
+    }
+
+    #[test]
+    fn a_file_over_the_size_cap_is_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file");
+        std::fs::write(&path, "four").expect("write");
+        assert_eq!(read_capped(&path, 4).expect("at the cap"), b"four");
+        let error = read_capped(&path, 3).expect_err("over the cap");
+        assert_eq!(error.kind(), ErrorKind::FileTooLarge);
+    }
 }

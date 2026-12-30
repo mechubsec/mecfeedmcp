@@ -11,8 +11,9 @@
 
 use anyhow::{Context, Result, bail};
 use mecfeedmcp_core::{
-    FeedVersions, Limits, Policy, SIGNATURE_FILE_MAX_BYTES, SIGNATURE_FILE_NAME, SignatureFile,
-    SnapshotDocument, TrustedKeys, parse_signature_file,
+    CURRENT_FILE_MAX_BYTES, FeedVersions, Limits, Policy, SIGNATURE_FILE_MAX_BYTES,
+    SIGNATURE_FILE_NAME, SNAPSHOT_FILE_MAX_BYTES, SignatureFile, SnapshotDocument, TrustedKeys,
+    parse_signature_file,
 };
 use std::{
     fs::{self, File},
@@ -74,8 +75,12 @@ pub fn current_number(dir: &Path) -> Result<Option<u64>> {
     }
     let mut text = String::new();
     open_regular(&path, "current")?
+        .take(CURRENT_FILE_MAX_BYTES as u64 + 1)
         .read_to_string(&mut text)
         .context("reading current")?;
+    if text.len() > CURRENT_FILE_MAX_BYTES {
+        bail!("current is too large");
+    }
     let number: u64 = text.trim().parse().context("parsing current")?;
     if number == 0 {
         bail!("current is zero");
@@ -111,12 +116,23 @@ fn version_numbers(dir: &Path) -> Result<Vec<u64>> {
     Ok(numbers)
 }
 
-fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument> {
-    let path = version_dir.join("snapshot.json");
+/// The bytes of a `snapshot.json` of at most `cap` bytes.
+fn read_bounded(source: impl Read, cap: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_regular(&path, "snapshot.json")?
+    source
+        .take(cap as u64 + 1)
         .read_to_end(&mut bytes)
         .context("reading snapshot.json")?;
+    if bytes.len() > cap {
+        bail!("snapshot.json is too large");
+    }
+    Ok(bytes)
+}
+
+fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument> {
+    let path = version_dir.join("snapshot.json");
+    let file = open_regular(&path, "snapshot.json")?;
+    let bytes = read_bounded(file, SNAPSHOT_FILE_MAX_BYTES)?;
     serde_json::from_slice(&bytes).context("parsing snapshot.json")
 }
 

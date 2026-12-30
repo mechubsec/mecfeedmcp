@@ -63,6 +63,8 @@ SystemCallFilter=@system-service
 SystemCallFilter=~@privileged @obsolete @mount @swap @reboot @module
 SystemCallErrorNumber=EPERM
 TasksMax=256
+MemoryMax=2G
+MemorySwapMax=0
 LimitNOFILE=4096
 
 [Install]

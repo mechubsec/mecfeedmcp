@@ -16,6 +16,7 @@ The shared `mecmcp` crates are pinned — to `v0.42.0`.
 | `/var/lib/mecfeedmcp/tokens.json` | bearer-token store |
 | `/var/lib/mecfeedmcp/audit-hmac.key` | audit HMAC key (generated on first run) |
 | `/var/lib/mecfeedmcp/changeset-state.json` | change-set state |
+| `/var/lib/mecfeedmcp/changeset-state.json.published` | number and digest of the last published version |
 | `/var/lib/mecfeedmcp/snapshot-signing.key` | snapshot signing key (`0600 mecfeedmcp`, never leaves the host) |
 | `/var/lib/mecfeed-snapshots` | snapshots: written by the MCP server, read by mecfeed-serve (mecfeedmcp:mecfeed-serve, setgid 2750) |
 | `/etc/mecfeed-serve/tls.crt`, `tls.key` | feed-server TLS material |
@@ -238,7 +239,51 @@ With Docker:
 5. Publish the feed again, as above.
 
 Serve verifies once per `current` change and serves from memory. A `.sig`
-changed after that is noticed at the next publish or serve restart.
+changed after that is noticed at the next publish or serve restart. A set that
+does not verify answers 503 and is tried again after 5 seconds, or at once when
+`current` changes.
+
+Starting over or restoring a backup. The MCP server records the last version it
+published in `<changeset_state_file>.published` and does not start when the stored
+snapshots do not include it. `mecfeed-serve` answers 503 when `current` goes back
+to an earlier version or disappears; it remembers this only while it runs. To put
+back older snapshots, or none, on purpose:
+
+1. Stop both services.
+2. Put the snapshots in place, or move `current` and `versions` aside to start
+   empty.
+3. Remove `/var/lib/mecfeedmcp/changeset-state.json.published`. With Docker it is
+   in the host directory mounted at `/var/lib/mecfeedmcp`.
+4. Start both services. The MCP server records the version it finds.
+
+A backup needs no such step when it is taken with both services stopped and holds
+the snapshots and `/var/lib/mecfeedmcp` together.
+
+A publish that did not finish. If the MCP server is killed in the middle of a
+publish, one of two things follows:
+
+- It does not start, and says that the publish of version N did not finish:
+  `versions/<N>` exists, but `current` still names the version before it.
+  `mecfeed-serve` then answers 503 after its next restart.
+- It starts, but every later `apply_feed_change` fails with `snapshot was not
+  stored`, because the interrupted change set is still open.
+
+To repair it:
+
+1. Stop both services.
+2. In the first case, move `versions/<N>` out of the snapshot directory.
+3. Move `changeset-state.json` aside, but keep `changeset-state.json.published`.
+   Changes that were waiting for approval or publishing must be planned again.
+4. Start both services. If `get_feed` does not show the interrupted change, plan,
+   approve and apply it again.
+
+If the error says instead that the record names version N, that version was
+published. Keep it, and restore `current` so that it holds N.
+
+The packaged feed server may use 2 GB of memory and no swap (`MemoryMax` and
+`MemorySwapMax` in its unit). Every
+stored version is held in memory, so raise it in a drop-in if the history grows
+that large. In a container, set a limit with `docker run --memory`.
 
 ## Client authentication
 
@@ -357,8 +402,10 @@ from separate addresses (separate /64s for IPv6).
 A host outside `--allow-cidr` sees a closed connection, not a 403. Each refusal
 is in the [access log](#access-log) as `client refused` with `client_ip` and a `reason`: `cidr`,
 `connections-per-address`, `connections-total`, `connection-rate` or `rate`. The
-log has at most one line per address and reason each minute, for up to 4096
-addresses. A stalled download is logged the same way, as `download closed` with the
+log has at most one line per address and reason each minute, and at most 256 such
+lines a minute in total; hosts outside `--allow-cidr` have a separate 256. After
+that, one line with the reason `log-limit` says that
+further refusals are not logged for now. A stalled download is logged the same way, as `download closed` with the
 reason `download-stalled`. Connections closed for being idle are not logged.
 
 ## Access log
@@ -387,11 +434,12 @@ zcat -f /var/lib/mecfeed-serve/audit.jsonl* | jq -rR 'fromjson? | select(.fields
 | `version`, `snapshot_digest` | the snapshot served, on 200 and 304 |
 
 - **A 200 means served, not received.** If the client then stalls, a second line
-  has the reason `download-stalled`.
+  has the reason `download-stalled`, unless the [log limit](#limits) is reached.
 - **Not logged:** passwords, user names that are not in `clients.json`, paths,
   queries, a `/healthz` answered 200, failed TLS handshakes (including a client
   certificate from the wrong CA), and requests refused before they are understood,
-  such as headers over 16 KiB. Requests over the rate share one line a minute.
+  such as headers over 16 KiB. Requests over the rate share one line a minute,
+  within the same log limit.
 - **`RUST_LOG` filters stderr, not the file.** A value such as `warn` or
   `mecfeed_serve=debug` hides the lines there. In a container, add `audit=info` to
   it, for example `mecfeed_serve=debug,audit=info`.

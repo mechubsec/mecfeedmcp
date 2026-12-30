@@ -46,7 +46,7 @@ and `packaging/` and report any difference before relying on them.
 | OIDC issuer | `https://token.actions.githubusercontent.com` |
 | MCP endpoint | `http://127.0.0.1:30040/mcp` (HTTP) or stdio |
 | Feed endpoint | `https://<host>:8443/feeds/<format>/<kind>` from `mecfeed-serve` (TLS only) |
-| LXC layout | users `mecfeedmcp` and `mecfeed-serve`; config `/etc/mecfeedmcp/` (`feed.json`, `credentials.env`, `audit-hmac.key`) and `/etc/mecfeed-serve/` (`tls.crt`, `tls.key`, `snapshot-signing.pub`, `clients.json`); state `/var/lib/mecfeedmcp/` (`tokens.json`, `snapshot-signing.key`, `changeset-state.json`), snapshots `/var/lib/mecfeed-snapshots/`; units `mecfeedmcp.service`, `mecfeed-serve.service` |
+| LXC layout | users `mecfeedmcp` and `mecfeed-serve`; config `/etc/mecfeedmcp/` (`feed.json`, `credentials.env`, `audit-hmac.key`) and `/etc/mecfeed-serve/` (`tls.crt`, `tls.key`, `snapshot-signing.pub`, `clients.json`); state `/var/lib/mecfeedmcp/` (`tokens.json`, `snapshot-signing.key`, `changeset-state.json`, `changeset-state.json.published`), snapshots `/var/lib/mecfeed-snapshots/`; units `mecfeedmcp.service`, `mecfeed-serve.service` |
 | Platform | Linux; the LXC package targets Debian 13 |
 | Source credentials | A MISP API key, named in `feed.json` by `misp.api_key_env` or `misp.api_key_file`; never in JSON |
 
