@@ -1076,6 +1076,70 @@ mod tests {
         );
     }
 
+    const UNUSABLE: &str = "snapshot.json is not readable, too large or not valid";
+
+    fn open_error_within_five_seconds(fix: Fixture) -> GateError {
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(open_error(&fix));
+        });
+        receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open blocked")
+    }
+
+    #[tokio::test]
+    async fn an_unusable_snapshot_file_names_its_version() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let path = fix.snapshots.join("versions/1/snapshot.json");
+        fs::write(&path, "not json").expect("write");
+        assert_eq!(open_error(&fix), refused(1, UNUSABLE));
+        fs::File::create(&path)
+            .and_then(|file| file.set_len(mecfeedmcp_core::SNAPSHOT_FILE_MAX_BYTES as u64 + 1))
+            .expect("sparse file");
+        assert_eq!(open_error(&fix), refused(1, UNUSABLE));
+    }
+
+    #[tokio::test]
+    async fn a_current_file_over_the_size_cap_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let text = format!("1{}", " ".repeat(mecfeedmcp_core::CURRENT_FILE_MAX_BYTES));
+        fs::write(fix.snapshots.join("current"), text).expect("write");
+        assert_eq!(open_error(&fix), GateError::Store);
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_snapshot_file_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let path = fix.snapshots.join("versions/1/snapshot.json");
+        let moved = fix.snapshots.join("moved.json");
+        fs::rename(&path, &moved).expect("move");
+        std::os::unix::fs::symlink(&moved, &path).expect("symlink");
+        assert_eq!(open_error(&fix), refused(1, UNUSABLE));
+    }
+
+    #[tokio::test]
+    async fn a_fifo_snapshot_file_is_refused_without_blocking() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let path = fix.snapshots.join("versions/1/snapshot.json");
+        fs::remove_file(&path).expect("remove");
+        make_fifo(&path);
+        assert_eq!(open_error_within_five_seconds(fix), refused(1, UNUSABLE));
+    }
+
+    fn make_fifo(path: &std::path::Path) {
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            path,
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .expect("mkfifo");
+    }
+
     fn open(fix: &Fixture, lab: bool) -> FeedPublisher {
         FeedPublisher::open(
             &fix.snapshots,

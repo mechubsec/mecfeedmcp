@@ -3,16 +3,16 @@
 //! Opening the directory verifies the latest version's signature.
 
 use std::fs::{self, File, OpenOptions};
-use std::io::{Read, Write};
+use std::io::{self, ErrorKind, Read, Write};
 use std::os::unix::fs::OpenOptionsExt;
 use std::path::{Path, PathBuf};
 
 use mecfeedmcp_core::{
-    FeedVersions, Limits, Policy, SIGNATURE_FILE_MAX_BYTES, SIGNATURE_FILE_NAME, SignatureError,
-    SnapshotDocument, TrustedKeys, VersionError, parse_signature_file,
+    CURRENT_FILE_MAX_BYTES, FeedVersions, Limits, Policy, SIGNATURE_FILE_MAX_BYTES,
+    SIGNATURE_FILE_NAME, SNAPSHOT_FILE_MAX_BYTES, SignatureError, SnapshotDocument, TrustedKeys,
+    VersionError, parse_signature_file,
 };
 use rustix::fs::{Mode, OFlags};
-use rustix::io::Errno;
 use thiserror::Error;
 
 /// Why a snapshot directory operation failed.
@@ -161,7 +161,11 @@ fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError>
     .map_err(|_| StoreError::Log)?;
     let mut versions = FeedVersions::open(baseline);
     for number in &numbers {
-        let document = read_snapshot(&version_dir(dir, *number)?)?;
+        let document =
+            read_snapshot(&version_dir(dir, *number)?).map_err(|_| StoreError::StoredVersion {
+                version: *number,
+                reason: "snapshot.json is not readable, too large or not valid",
+            })?;
         if document.number != *number {
             return Err(StoreError::Log);
         }
@@ -187,26 +191,14 @@ fn verify_signature(
         version: number,
         reason,
     };
-    let unreadable = "the signature is not a readable regular file";
     let path = version_dir(dir, number)?.join(SIGNATURE_FILE_NAME);
-    // NONBLOCK keeps the open of a FIFO from waiting for a writer.
-    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
-    let file = rustix::fs::open(&path, flags, Mode::empty()).map_err(|error| {
-        refused(if error == Errno::NOENT {
-            "the signature is missing"
-        } else {
-            unreadable
+    let bytes = read_capped(&path, SIGNATURE_FILE_MAX_BYTES).map_err(|error| {
+        refused(match error.kind() {
+            ErrorKind::NotFound => "the signature is missing",
+            ErrorKind::FileTooLarge => "the signature is malformed",
+            _ => "the signature is not a readable regular file",
         })
     })?;
-    let file = File::from(file);
-    if !file.metadata().is_ok_and(|meta| meta.is_file()) {
-        return Err(refused(unreadable));
-    }
-    let mut bytes = Vec::new();
-    // One byte past the cap, so an oversized file fails the parse.
-    file.take(SIGNATURE_FILE_MAX_BYTES as u64 + 1)
-        .read_to_end(&mut bytes)
-        .map_err(|_| refused(unreadable))?;
     let signature =
         parse_signature_file(&bytes).map_err(|_| refused("the signature is malformed"))?;
     trusted.verify(digest, &signature).map_err(|error| {
@@ -218,6 +210,24 @@ fn verify_signature(
             _ => "the signature does not verify",
         })
     })
+}
+
+/// The bytes of a regular file of at most `cap` bytes. A symlink is refused and
+/// a FIFO is not waited on.
+fn read_capped(path: &Path, cap: usize) -> io::Result<Vec<u8>> {
+    // NONBLOCK keeps the open of a FIFO from waiting for a writer.
+    let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
+    let file = File::from(rustix::fs::open(path, flags, Mode::empty())?);
+    if !file.metadata()?.is_file() {
+        return Err(ErrorKind::InvalidInput.into());
+    }
+    let mut bytes = Vec::new();
+    // One byte past the cap tells an oversized file from a full one.
+    file.take(cap as u64 + 1).read_to_end(&mut bytes)?;
+    if bytes.len() > cap {
+        return Err(ErrorKind::FileTooLarge.into());
+    }
+    Ok(bytes)
 }
 
 fn map_version(error: VersionError, number: u64) -> StoreError {
@@ -283,7 +293,7 @@ fn write_snapshot(version_dir: &Path, document: &SnapshotDocument) -> Result<(),
     if is_symlink(&partial) || is_symlink(&final_path) {
         return Err(StoreError::File);
     }
-    let bytes = serde_json::to_vec(document).map_err(|_| StoreError::File)?;
+    let bytes = encode(document, SNAPSHOT_FILE_MAX_BYTES)?;
     write_new(&partial, &bytes)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
     let read_back = read_snapshot(version_dir)?;
@@ -293,14 +303,18 @@ fn write_snapshot(version_dir: &Path, document: &SnapshotDocument) -> Result<(),
     Ok(())
 }
 
-fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument, StoreError> {
-    let path = version_dir.join("snapshot.json");
-    if is_symlink(&path) {
+/// `document` as stored, refused when it is larger than `cap` bytes.
+fn encode(document: &SnapshotDocument, cap: usize) -> Result<Vec<u8>, StoreError> {
+    let bytes = serde_json::to_vec(document).map_err(|_| StoreError::File)?;
+    if bytes.len() > cap {
         return Err(StoreError::File);
     }
-    let mut file = File::open(&path).map_err(|_| StoreError::File)?;
-    let mut bytes = Vec::new();
-    file.read_to_end(&mut bytes).map_err(|_| StoreError::File)?;
+    Ok(bytes)
+}
+
+fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument, StoreError> {
+    let bytes = read_capped(&version_dir.join("snapshot.json"), SNAPSHOT_FILE_MAX_BYTES)
+        .map_err(|_| StoreError::File)?;
     serde_json::from_slice(&bytes).map_err(|_| StoreError::File)
 }
 
@@ -317,15 +331,14 @@ fn write_current(dir: &Path, number: u64) -> Result<(), StoreError> {
 }
 
 fn current_number(dir: &Path) -> Result<Option<u64>, StoreError> {
-    let path = dir.join("current");
-    if !path.exists() {
-        return Ok(None);
-    }
-    if is_symlink(&path) {
-        return Err(StoreError::File);
-    }
-    let text = fs::read_to_string(&path).map_err(|_| StoreError::File)?;
-    let text = text.trim();
+    let bytes = match read_capped(&dir.join("current"), CURRENT_FILE_MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StoreError::File),
+    };
+    let text = std::str::from_utf8(&bytes)
+        .map_err(|_| StoreError::File)?
+        .trim();
     if text.is_empty() {
         return Err(StoreError::Log);
     }
@@ -376,4 +389,33 @@ fn sync_dir(dir: &Path) -> Result<(), StoreError> {
 fn is_symlink(path: &Path) -> bool {
     path.symlink_metadata()
         .is_ok_and(|meta| meta.file_type().is_symlink())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{ErrorKind, SnapshotDocument, encode, read_capped};
+
+    #[test]
+    fn a_document_over_the_size_cap_is_not_encoded() {
+        let document = SnapshotDocument {
+            number: 1,
+            parent: None,
+            content_digest: String::new(),
+            digest: String::new(),
+            entries: Vec::new(),
+        };
+        let size = encode(&document, usize::MAX).expect("no cap").len();
+        assert!(encode(&document, size).is_ok());
+        assert!(encode(&document, size - 1).is_err());
+    }
+
+    #[test]
+    fn a_file_over_the_size_cap_is_not_read() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("file");
+        std::fs::write(&path, "four").expect("write");
+        assert_eq!(read_capped(&path, 4).expect("at the cap"), b"four");
+        let error = read_capped(&path, 3).expect_err("over the cap");
+        assert_eq!(error.kind(), ErrorKind::FileTooLarge);
+    }
 }
