@@ -420,7 +420,9 @@ fn load_snapshot_keys(signing_key_file: &Path, trusted: &[PathBuf]) -> Result<Sn
                 .with_context(|| format!("parsing trusted snapshot key {}", path.display()))
         })
         .collect::<Result<Vec<_>>>()?;
-    SnapshotKeys::new(signing_key, extra).context("trusted snapshot keys are not acceptable")
+    SnapshotKeys::new(signing_key, extra).context(
+        "trusted snapshot keys are not acceptable; do not pass the server's own public key",
+    )
 }
 
 /// Create (`init`) or load the snapshot signing key and return `(public_base64, key_id)`.
@@ -866,6 +868,16 @@ mod tests {
         set_mode(0o660);
         let error = validate().expect_err("group-writable");
         assert!(format!("{error:#}").contains(&named), "{error:#}");
+
+        let (own_public, _) = snapshot_key_action(&signing, false).expect("own key");
+        std::fs::write(&public, format!("{own_public}\n")).expect("write");
+        let error = load_snapshot_keys(&signing, trusted)
+            .err()
+            .expect("own key");
+        assert!(
+            format!("{error:#}").contains("do not pass the server's own public key"),
+            "{error:#}"
+        );
 
         std::fs::write(&public, "not a key\n").expect("write");
         let error = load_snapshot_keys(&signing, trusted)

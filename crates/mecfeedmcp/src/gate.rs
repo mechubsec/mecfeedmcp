@@ -61,13 +61,12 @@ pub enum GateError {
     /// The snapshot was not stored.
     #[error("snapshot was not stored")]
     Store,
-    /// The latest stored version's signature does not verify it. Only
-    /// [`FeedPublisher::open`] returns this.
-    #[error("snapshot signature of version {version} {reason}")]
-    Signature {
-        /// Latest version number.
+    /// A stored version is refused. Only [`FeedPublisher::open`] returns this.
+    #[error("stored version {version}: {reason}")]
+    StoredVersion {
+        /// Number of the refused version.
         version: u64,
-        /// What is wrong with its signature file.
+        /// Why it is refused.
         reason: &'static str,
     },
     /// Feed state could not be locked.
@@ -768,8 +767,9 @@ fn check_principal(value: &str) -> Result<(), GateError> {
 
 fn map_store(error: StoreError) -> GateError {
     match error {
-        StoreError::Digest => GateError::Digest,
-        StoreError::Signature { version, reason } => GateError::Signature { version, reason },
+        StoreError::StoredVersion { version, reason } => {
+            GateError::StoredVersion { version, reason }
+        }
         _ => GateError::Store,
     }
 }
@@ -916,8 +916,8 @@ mod tests {
         }
     }
 
-    fn signature_error(version: u64, reason: &'static str) -> GateError {
-        GateError::Signature { version, reason }
+    fn refused(version: u64, reason: &'static str) -> GateError {
+        GateError::StoredVersion { version, reason }
     }
 
     /// Publish one version per value through a lab-mode publisher.
@@ -957,7 +957,10 @@ mod tests {
         let fix = fixture();
         publish_values(&open(&fix, true), &["1.0.0.1"]).await;
         replace_version_one(&fix);
-        assert_eq!(open_error(&fix), signature_error(1, "does not verify"));
+        assert_eq!(
+            open_error(&fix),
+            refused(1, "the signature does not verify")
+        );
     }
 
     #[tokio::test]
@@ -965,7 +968,23 @@ mod tests {
         let fix = fixture();
         publish_values(&open(&fix, true), &["1.0.0.1", "1.0.0.2"]).await;
         replace_version_one(&fix);
-        assert_eq!(open_error(&fix), GateError::Digest);
+        assert_eq!(
+            open_error(&fix).to_string(),
+            "stored version 2: the digest does not match; for a store written by an earlier \
+             build see \"Upgrading from an earlier build\" in docs/operations.md"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_stored_row_that_is_not_accepted_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let path = fix.snapshots.join("versions/1/snapshot.json");
+        let mut document: mecfeedmcp_core::SnapshotDocument =
+            serde_json::from_slice(&fs::read(&path).expect("read")).expect("document");
+        document.entries[0].source = "two words".to_string();
+        fs::write(&path, serde_json::to_vec(&document).expect("serialize")).expect("write");
+        assert_eq!(open_error(&fix), refused(1, "a row is not accepted"));
     }
 
     #[tokio::test]
@@ -973,7 +992,7 @@ mod tests {
         let fix = fixture();
         publish_values(&open(&fix, true), &["1.0.0.1"]).await;
         fs::remove_file(sig_path(&fix, 1)).expect("remove");
-        assert_eq!(open_error(&fix), signature_error(1, "is missing"));
+        assert_eq!(open_error(&fix), refused(1, "the signature is missing"));
     }
 
     #[tokio::test]
@@ -984,7 +1003,7 @@ mod tests {
         oversized.resize(mecfeedmcp_core::SIGNATURE_FILE_MAX_BYTES + 1, b' ');
         for bytes in [b"not json".to_vec(), oversized] {
             fs::write(sig_path(&fix, 1), bytes).expect("write");
-            assert_eq!(open_error(&fix), signature_error(1, "is malformed"));
+            assert_eq!(open_error(&fix), refused(1, "the signature is malformed"));
         }
     }
 
@@ -1003,7 +1022,7 @@ mod tests {
         let error = open_error(&fix);
         assert_eq!(
             error.to_string(),
-            "snapshot signature of version 1 names a key that is not trusted; \
+            "stored version 1: the signature names a key that is not trusted; \
              pass its public key with --trusted-snapshot-key"
         );
     }
@@ -1013,7 +1032,10 @@ mod tests {
         let fix = fixture();
         publish_values(&open(&fix, true), &["1.0.0.1", "1.0.0.2"]).await;
         fs::copy(sig_path(&fix, 1), sig_path(&fix, 2)).expect("copy");
-        assert_eq!(open_error(&fix), signature_error(2, "does not verify"));
+        assert_eq!(
+            open_error(&fix),
+            refused(2, "the signature does not verify")
+        );
     }
 
     #[tokio::test]
@@ -1025,7 +1047,7 @@ mod tests {
         std::os::unix::fs::symlink(&real, sig_path(&fix, 1)).expect("symlink");
         assert_eq!(
             open_error(&fix),
-            signature_error(1, "is not a readable regular file")
+            refused(1, "the signature is not a readable regular file")
         );
     }
 
@@ -1048,7 +1070,10 @@ mod tests {
         let error = receiver
             .recv_timeout(Duration::from_secs(5))
             .expect("open blocked on the FIFO");
-        assert_eq!(error, signature_error(1, "is not a readable regular file"));
+        assert_eq!(
+            error,
+            refused(1, "the signature is not a readable regular file")
+        );
     }
 
     fn open(fix: &Fixture, lab: bool) -> FeedPublisher {
@@ -1308,7 +1333,7 @@ mod tests {
             Duration::from_secs(900),
             keys(&fix),
         ) {
-            Err(err) => assert_eq!(err, GateError::Digest),
+            Err(err) => assert!(matches!(err, GateError::StoredVersion { version: 1, .. })),
             Ok(_) => panic!("open accepted a tampered snapshot"),
         }
     }
@@ -1361,7 +1386,7 @@ mod tests {
 
         assert!(matches!(
             try_open(&fix, alone()),
-            Err(GateError::Signature { version: 1, .. })
+            Err(GateError::StoredVersion { version: 1, .. })
         ));
         publish_values(
             &try_open(&fix, with_old).expect("old key trusted"),
@@ -1428,6 +1453,9 @@ mod tests {
                 .trim(),
             "3"
         );
+        drop(publisher);
+        let reopened = open(&fix, true);
+        assert_eq!(reopened.history().expect("lock").len(), 3);
     }
 
     async fn planned(publisher: &FeedPublisher) -> super::PlanReceipt {

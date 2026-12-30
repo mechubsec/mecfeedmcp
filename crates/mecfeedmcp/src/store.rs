@@ -30,12 +30,12 @@ pub enum StoreError {
     /// The documents on disk do not form one feed log.
     #[error("snapshot log is not acceptable")]
     Log,
-    /// The latest version's `snapshot.sig` does not verify it.
-    #[error("snapshot signature of version {version} {reason}")]
-    Signature {
-        /// Latest version number.
+    /// A stored version is refused.
+    #[error("stored version {version}: {reason}")]
+    StoredVersion {
+        /// Number of the refused version.
         version: u64,
-        /// What is wrong with its signature file.
+        /// Why it is refused.
         reason: &'static str,
     },
 }
@@ -165,7 +165,9 @@ fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError>
         if document.number != *number {
             return Err(StoreError::Log);
         }
-        versions.import_document(document, 0).map_err(map_version)?;
+        versions
+            .import_document(document, 0)
+            .map_err(|error| map_version(error, *number))?;
     }
     versions.update_policy(policy);
     match (current, numbers.last().copied()) {
@@ -181,17 +183,17 @@ fn verify_signature(
     digest: &str,
     trusted: &TrustedKeys,
 ) -> Result<(), StoreError> {
-    let refused = |reason| StoreError::Signature {
+    let refused = |reason| StoreError::StoredVersion {
         version: number,
         reason,
     };
-    let unreadable = "is not a readable regular file";
+    let unreadable = "the signature is not a readable regular file";
     let path = version_dir(dir, number)?.join(SIGNATURE_FILE_NAME);
     // NONBLOCK keeps the open of a FIFO from waiting for a writer.
     let flags = OFlags::RDONLY | OFlags::NOFOLLOW | OFlags::NONBLOCK | OFlags::CLOEXEC;
     let file = rustix::fs::open(&path, flags, Mode::empty()).map_err(|error| {
         refused(if error == Errno::NOENT {
-            "is missing"
+            "the signature is missing"
         } else {
             unreadable
         })
@@ -205,21 +207,31 @@ fn verify_signature(
     file.take(SIGNATURE_FILE_MAX_BYTES as u64 + 1)
         .read_to_end(&mut bytes)
         .map_err(|_| refused(unreadable))?;
-    let signature = parse_signature_file(&bytes).map_err(|_| refused("is malformed"))?;
+    let signature =
+        parse_signature_file(&bytes).map_err(|_| refused("the signature is malformed"))?;
     trusted.verify(digest, &signature).map_err(|error| {
         refused(match error {
             SignatureError::UnknownKey => {
-                "names a key that is not trusted; pass its public key with --trusted-snapshot-key"
+                "the signature names a key that is not trusted; pass its public key with \
+                 --trusted-snapshot-key"
             }
-            _ => "does not verify",
+            _ => "the signature does not verify",
         })
     })
 }
 
-fn map_version(error: VersionError) -> StoreError {
-    match error {
-        VersionError::Digest => StoreError::Digest,
-        _ => StoreError::Log,
+fn map_version(error: VersionError, number: u64) -> StoreError {
+    let reason = match error {
+        VersionError::Digest => {
+            "the digest does not match; for a store written by an earlier build see \
+             \"Upgrading from an earlier build\" in docs/operations.md"
+        }
+        VersionError::Row => "a row is not accepted",
+        _ => return StoreError::Log,
+    };
+    StoreError::StoredVersion {
+        version: number,
+        reason,
     }
 }
 
