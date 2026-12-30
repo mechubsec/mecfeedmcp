@@ -7,7 +7,9 @@ use std::io::{ErrorKind, Write};
 use std::os::unix::fs::{OpenOptionsExt, PermissionsExt};
 use std::path::{Path, PathBuf};
 
-use mecfeedmcp_core::{PublicKey, SignatureError, encode_signature_file, signing_input};
+use mecfeedmcp_core::{
+    PublicKey, SignatureError, TrustedKeys, encode_signature_file, signing_input,
+};
 use mecmcp_audit::signing::{self as audit_signing, SigningError, SigningKey};
 use thiserror::Error;
 
@@ -32,6 +34,30 @@ pub enum SnapshotKeyError {
     /// The digest or the public key does not fit the snapshot signature format.
     #[error(transparent)]
     Format(#[from] SignatureError),
+}
+
+/// The key that signs new snapshots and the keys a stored one may be signed by.
+pub struct SnapshotKeys {
+    pub(crate) signing: SigningKey,
+    pub(crate) trusted: TrustedKeys,
+}
+
+impl SnapshotKeys {
+    /// Trust the public half of `signing` and every key in `extra`.
+    ///
+    /// # Errors
+    ///
+    /// Returns [`SnapshotKeyError::Format`] when two of those keys share a key
+    /// id, which includes naming the signing key's own public half in `extra`.
+    pub fn new(signing: SigningKey, extra: Vec<PublicKey>) -> Result<Self, SnapshotKeyError> {
+        let (text, _) = public_key_text(&signing)?;
+        let mut keys = vec![PublicKey::from_base64(&text)?];
+        keys.extend(extra);
+        Ok(Self {
+            trusted: TrustedKeys::new(keys)?,
+            signing,
+        })
+    }
 }
 
 /// Create a new signing key at `path` with mode 0600 and return its

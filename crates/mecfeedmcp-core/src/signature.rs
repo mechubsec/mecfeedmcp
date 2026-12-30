@@ -1,8 +1,9 @@
 //! Detached Ed25519 signatures over published snapshots.
 //!
 //! The MCP server writes `versions/<N>/snapshot.sig` beside each
-//! `snapshot.json`; mecfeed-serve verifies the current version's file before
-//! serving it. Both sides use these functions so the format cannot drift.
+//! `snapshot.json`. It verifies the latest version's file at startup, and
+//! mecfeed-serve verifies the current version's file before serving it. Both
+//! sides use these functions so the format cannot drift.
 
 use base64::prelude::*;
 use ed25519_dalek::{Signature, VerifyingKey};
@@ -175,7 +176,7 @@ pub fn encode_signature_file(key_id: &str, signature_base64: &str) -> Vec<u8> {
     .into_bytes()
 }
 
-/// The keys mecfeed-serve accepts snapshot signatures from.
+/// The keys a reader accepts snapshot signatures from.
 #[derive(Debug, Clone)]
 pub struct TrustedKeys {
     keys: Vec<PublicKey>,

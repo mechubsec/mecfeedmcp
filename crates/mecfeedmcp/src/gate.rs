@@ -22,6 +22,7 @@ use serde::{Deserialize, Serialize};
 use thiserror::Error;
 use tokio_util::sync::CancellationToken;
 
+use crate::snapshot_key::SnapshotKeys;
 use crate::store::{self, StoreError};
 
 const ENDPOINT: &str = "https://feed.invalid/mecfeed";
@@ -60,6 +61,15 @@ pub enum GateError {
     /// The snapshot was not stored.
     #[error("snapshot was not stored")]
     Store,
+    /// The latest stored version's signature does not verify it. Only
+    /// [`FeedPublisher::open`] returns this.
+    #[error("snapshot signature of version {version} {reason}")]
+    Signature {
+        /// Latest version number.
+        version: u64,
+        /// What is wrong with its signature file.
+        reason: &'static str,
+    },
     /// Feed state could not be locked.
     #[error("feed state is unavailable")]
     State,
@@ -182,8 +192,9 @@ impl FeedPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when a path or the stored log is not acceptable.
-    /// Every snapshot this publisher writes is signed with signing_key.
+    /// Returns an error when a path, the stored log or the latest version's
+    /// signature is not acceptable. Every snapshot this publisher writes is
+    /// signed with the signing key in `keys`.
     pub fn open(
         snapshot_dir: &Path,
         state_file: &Path,
@@ -191,13 +202,14 @@ impl FeedPublisher {
         device: &str,
         lab_mode: bool,
         approval_ttl: Duration,
-        signing_key: SigningKey,
+        keys: SnapshotKeys,
     ) -> Result<Self, GateError> {
         check_principal(device)?;
         if !state_file.is_absolute() {
             return Err(GateError::Store);
         }
-        let (snapshot_dir, versions) = store::open_dir(snapshot_dir, policy).map_err(map_store)?;
+        let (snapshot_dir, versions) =
+            store::open_dir(snapshot_dir, policy, &keys.trusted).map_err(map_store)?;
         let limits = OperationLimits {
             max_actions_per_set: 100,
             ..OperationLimits::default()
@@ -210,7 +222,7 @@ impl FeedPublisher {
             inner: Arc::new(Mutex::new(Inner {
                 versions,
                 snapshot_dir,
-                signing_key,
+                signing_key: keys.signing,
             })),
             device: device.to_string(),
             policy_signature: mutation_policy_signature(POLICY_ID),
@@ -757,6 +769,7 @@ fn check_principal(value: &str) -> Result<(), GateError> {
 fn map_store(error: StoreError) -> GateError {
     match error {
         StoreError::Digest => GateError::Digest,
+        StoreError::Signature { version, reason } => GateError::Signature { version, reason },
         _ => GateError::Store,
     }
 }
@@ -820,11 +833,13 @@ pub(crate) fn parse_kind(kind: &str) -> Option<IndicatorKind> {
 #[cfg(test)]
 mod tests {
     use std::fs;
+    use std::os::unix::fs::PermissionsExt;
     use std::time::Duration;
 
     use mecfeedmcp_core::{IndicatorKind, Limits, Proposal, ProposedEntry};
 
     use super::{FeedPublisher, GateError, Policy};
+    use crate::SnapshotKeys;
 
     const NOW: i64 = 1_700_000_000;
     const WEEK: i64 = 7 * 24 * 60 * 60;
@@ -878,6 +893,164 @@ mod tests {
         assert_eq!(trusted.verify(digest, &file), Ok(()));
     }
 
+    fn keys(fix: &Fixture) -> SnapshotKeys {
+        SnapshotKeys::new(signing_key(fix), Vec::new()).expect("keys")
+    }
+
+    fn try_open(fix: &Fixture, keys: SnapshotKeys) -> Result<FeedPublisher, GateError> {
+        FeedPublisher::open(
+            &fix.snapshots,
+            &fix.state,
+            policy(),
+            "lab",
+            true,
+            Duration::from_secs(900),
+            keys,
+        )
+    }
+
+    fn open_error(fix: &Fixture) -> GateError {
+        match try_open(fix, keys(fix)) {
+            Err(error) => error,
+            Ok(_) => panic!("open accepted the store"),
+        }
+    }
+
+    fn signature_error(version: u64, reason: &'static str) -> GateError {
+        GateError::Signature { version, reason }
+    }
+
+    /// Publish one version per value through a lab-mode publisher.
+    async fn publish_values(publisher: &FeedPublisher, values: &[&str]) {
+        for value in values {
+            let plan = publisher
+                .plan("alice", one(value), NOW)
+                .await
+                .expect("plan");
+            publisher
+                .apply("alice", &attr(), &plan.change_set_id, &plan.digest, NOW)
+                .await
+                .expect("apply");
+        }
+    }
+
+    fn sig_path(fix: &Fixture, version: u64) -> std::path::PathBuf {
+        fix.snapshots.join(format!(
+            "versions/{version}/{}",
+            mecfeedmcp_core::SIGNATURE_FILE_NAME
+        ))
+    }
+
+    /// Replace version 1 with another valid version 1, digests recomputed.
+    fn replace_version_one(fix: &Fixture) {
+        let mut other = mecfeedmcp_core::FeedVersions::open(policy());
+        other.publish(&one("1.0.0.9"), NOW).expect("publish");
+        fs::write(
+            fix.snapshots.join("versions/1/snapshot.json"),
+            serde_json::to_vec(&other.document(1).expect("document")).expect("serialize"),
+        )
+        .expect("write");
+    }
+
+    #[tokio::test]
+    async fn a_changed_latest_version_with_matching_digests_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        replace_version_one(&fix);
+        assert_eq!(open_error(&fix), signature_error(1, "does not verify"));
+    }
+
+    #[tokio::test]
+    async fn a_changed_older_version_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1", "1.0.0.2"]).await;
+        replace_version_one(&fix);
+        assert_eq!(open_error(&fix), GateError::Digest);
+    }
+
+    #[tokio::test]
+    async fn a_missing_signature_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        fs::remove_file(sig_path(&fix, 1)).expect("remove");
+        assert_eq!(open_error(&fix), signature_error(1, "is missing"));
+    }
+
+    #[tokio::test]
+    async fn a_malformed_or_oversized_signature_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let mut oversized = fs::read(sig_path(&fix, 1)).expect("read");
+        oversized.resize(mecfeedmcp_core::SIGNATURE_FILE_MAX_BYTES + 1, b' ');
+        for bytes in [b"not json".to_vec(), oversized] {
+            fs::write(sig_path(&fix, 1), bytes).expect("write");
+            assert_eq!(open_error(&fix), signature_error(1, "is malformed"));
+        }
+    }
+
+    #[tokio::test]
+    async fn a_signature_by_an_unknown_key_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let digest = open(&fix, true)
+            .latest()
+            .expect("lock")
+            .expect("latest")
+            .digest;
+        let (other, _) = mecmcp_audit::signing::generate_keypair();
+        let signature = crate::snapshot_key::signature_file(&digest, &other).expect("sign");
+        fs::write(sig_path(&fix, 1), signature).expect("write");
+        let error = open_error(&fix);
+        assert_eq!(
+            error.to_string(),
+            "snapshot signature of version 1 names a key that is not trusted; \
+             pass its public key with --trusted-snapshot-key"
+        );
+    }
+
+    #[tokio::test]
+    async fn a_signature_of_another_version_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1", "1.0.0.2"]).await;
+        fs::copy(sig_path(&fix, 1), sig_path(&fix, 2)).expect("copy");
+        assert_eq!(open_error(&fix), signature_error(2, "does not verify"));
+    }
+
+    #[tokio::test]
+    async fn a_symlinked_signature_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let real = fix.snapshots.join("real.sig");
+        fs::rename(sig_path(&fix, 1), &real).expect("move");
+        std::os::unix::fs::symlink(&real, sig_path(&fix, 1)).expect("symlink");
+        assert_eq!(
+            open_error(&fix),
+            signature_error(1, "is not a readable regular file")
+        );
+    }
+
+    #[tokio::test]
+    async fn a_fifo_signature_is_refused_without_blocking() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        fs::remove_file(sig_path(&fix, 1)).expect("remove");
+        rustix::fs::mkfifoat(
+            rustix::fs::CWD,
+            sig_path(&fix, 1),
+            rustix::fs::Mode::from_raw_mode(0o600),
+        )
+        .expect("mkfifo");
+        // On a thread, so an open that waits for a writer fails instead of hanging.
+        let (sender, receiver) = std::sync::mpsc::channel();
+        std::thread::spawn(move || {
+            let _ = sender.send(open_error(&fix));
+        });
+        let error = receiver
+            .recv_timeout(Duration::from_secs(5))
+            .expect("open blocked on the FIFO");
+        assert_eq!(error, signature_error(1, "is not a readable regular file"));
+    }
+
     fn open(fix: &Fixture, lab: bool) -> FeedPublisher {
         FeedPublisher::open(
             &fix.snapshots,
@@ -886,7 +1059,7 @@ mod tests {
             "lab",
             lab,
             Duration::from_secs(900),
-            signing_key(fix),
+            keys(fix),
         )
         .expect("open")
     }
@@ -974,7 +1147,7 @@ mod tests {
             "lab",
             false,
             Duration::from_secs(900),
-            signing_key(&fix),
+            keys(&fix),
         )
         .expect("reopen");
         assert!(publisher.latest().expect("lock").is_some());
@@ -1005,7 +1178,7 @@ mod tests {
                 "lab",
                 false,
                 Duration::from_secs(900),
-                signing_key(&fix),
+                keys(&fix),
             )
             .expect("open");
             let mut proposal = one("1.0.0.0/16");
@@ -1133,7 +1306,7 @@ mod tests {
             "lab",
             false,
             Duration::from_secs(900),
-            signing_key(&fix),
+            keys(&fix),
         ) {
             Err(err) => assert_eq!(err, GateError::Digest),
             Ok(_) => panic!("open accepted a tampered snapshot"),
@@ -1174,17 +1347,29 @@ mod tests {
                 .expect("apply");
         }
         let (rotated, _) = mecmcp_audit::signing::generate_keypair();
-        let publisher = FeedPublisher::open(
-            &fix.snapshots,
-            &fix.state,
-            policy(),
-            "lab",
-            true,
-            Duration::from_secs(900),
-            rotated,
+        let encoded = mecmcp_audit::signing::encode_signing_key(&rotated);
+        let rotated_path = fix.snapshots.with_file_name("rotated.key");
+        fs::write(&rotated_path, encoded.as_bytes()).expect("write key");
+        fs::set_permissions(&rotated_path, fs::Permissions::from_mode(0o600)).expect("chmod");
+        let rotated = || mecmcp_audit::signing::load_signing_key(&rotated_path).expect("rotated");
+        let alone = || SnapshotKeys::new(rotated(), Vec::new()).expect("keys");
+        let with_old = SnapshotKeys::new(
+            rotated(),
+            vec![mecfeedmcp_core::PublicKey::from_base64(&fix.public).expect("old key")],
         )
-        .expect("open ignores signatures");
-        assert!(publisher.latest().expect("lock").is_some());
+        .expect("keys");
+
+        assert!(matches!(
+            try_open(&fix, alone()),
+            Err(GateError::Signature { version: 1, .. })
+        ));
+        publish_values(
+            &try_open(&fix, with_old).expect("old key trusted"),
+            &["1.0.0.2"],
+        )
+        .await;
+        let publisher = try_open(&fix, alone()).expect("old key no longer needed");
+        assert_eq!(publisher.history().expect("lock").len(), 2);
     }
 
     #[test]
