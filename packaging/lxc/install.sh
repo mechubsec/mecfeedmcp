@@ -60,9 +60,10 @@ required_files=(
     packaging/systemd/mecfeedmcp.sysusers
     packaging/systemd/mecfeedmcp.tmpfiles
     packaging/systemd/mecfeedmcp-tunnel.service.example
+    packaging/logrotate/mecfeedmcp-audit packaging/logrotate/mecfeed-serve-audit
     BUILD-INFO SBOM.cdx.json README.md LICENSE SECURITY.md docs/operations.md
 )
-required_dirs=(bin config packaging packaging/lxc packaging/systemd docs)
+required_dirs=(bin config packaging packaging/logrotate packaging/lxc packaging/systemd docs)
 
 validate_layout() {
     local entry type file_count=0 dir_count=0
@@ -210,6 +211,8 @@ signing_key_path=$(target_path /var/lib/mecfeedmcp/snapshot-signing.key)
 serve_config_dir=$(target_path /etc/mecfeed-serve)
 signing_pub_path="$serve_config_dir/snapshot-signing.pub"
 clients_path="$serve_config_dir/clients.json"
+logrotate_fragments=(mecfeedmcp-audit mecfeed-serve-audit)
+logrotate_dir=$(target_path /etc/logrotate.d)
 
 reject_unsafe_directory() {
     local path=$1
@@ -255,7 +258,7 @@ reject_unsafe_parent_dirs "$snapshot_dir/.parent-validation"
 managed_destinations=(
     "$bin_path" "$config_dir/feed.json.example" "$sysusers_path" "$tmpfiles_path"
     "$unit_path" "$tokens_path" "$hmac_path" "$signing_key_path" "$signing_pub_path"
-    "$clients_path"
+    "$clients_path" "${logrotate_fragments[@]/#/$logrotate_dir/}"
 )
 for destination in "${managed_destinations[@]}"; do
     reject_unsafe_file "$destination"
@@ -283,7 +286,7 @@ if (( live_install )); then
     if [[ "$skip_runtime_deps" != 1 ]]; then
         [[ -f /etc/debian_version ]] || die 'live installation requires Debian'
         apt-get update -qq
-        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates
+        DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates logrotate
         apt-get clean
         rm -rf /var/lib/apt/lists/*
     fi
@@ -296,7 +299,7 @@ install -d -m 0750 "$config_dir"
 install -d -m 0700 "$state_dir"
 install -d -m 2750 "$snapshot_dir"
 install -d -m 0755 "$(dirname -- "$bin_path")" "$(dirname -- "$sysusers_path")" \
-    "$(dirname -- "$tmpfiles_path")" "$(dirname -- "$unit_path")"
+    "$(dirname -- "$tmpfiles_path")" "$(dirname -- "$unit_path")" "$logrotate_dir"
 install -m 0755 "$package_dir/bin/mecfeedmcp" "$bin_path"
 install -m 0755 "$package_dir/bin/mecfeed-serve" "$(target_path /usr/local/bin/mecfeed-serve)"
 install -m 0644 "$package_dir/packaging/systemd/mecfeedmcp.sysusers" "$sysusers_path"
@@ -481,6 +484,14 @@ else
 fi
 warn_if_exec_start_lacks "$serve_unit_path" --trusted-snapshot-key
 warn_if_exec_start_lacks "$serve_unit_path" --clients-file --allow-anonymous-feeds
+for fragment in "${logrotate_fragments[@]}"; do
+    fragment_path="$logrotate_dir/$fragment"
+    if [[ -e "$fragment_path" ]] && ! cmp -s "$fragment_path" "$package_dir/packaging/logrotate/$fragment" && [[ "$force_unit" != 1 ]]; then
+        printf '%s\n' "preserving customized logrotate fragment: $fragment_path"
+    else
+        install -m 0644 "$package_dir/packaging/logrotate/$fragment" "$fragment_path"
+    fi
+done
 if (( live_install )) && [[ "$skip_reload" != 1 ]]; then
     systemctl daemon-reload
 fi

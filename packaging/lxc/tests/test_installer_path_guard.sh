@@ -15,12 +15,14 @@ trap 'rm -rf "$STAGING"' EXIT
 
 FAKE_PACKAGE="$STAGING/mecfeedmcp-test"
 install -d "$FAKE_PACKAGE/bin" "$FAKE_PACKAGE/config" "$FAKE_PACKAGE/packaging/lxc" \
-    "$FAKE_PACKAGE/packaging/systemd" "$FAKE_PACKAGE/docs"
+    "$FAKE_PACKAGE/packaging/systemd" "$FAKE_PACKAGE/packaging/logrotate" "$FAKE_PACKAGE/docs"
 
 cp "$PACKAGE_ROOT/packaging/lxc/install.sh" "$FAKE_PACKAGE/packaging/lxc/install.sh"
 cp "$PACKAGE_ROOT/packaging/systemd/mecfeedmcp.service" "$FAKE_PACKAGE/packaging/systemd/"
 cp "$PACKAGE_ROOT/packaging/systemd/mecfeedmcp.sysusers" "$FAKE_PACKAGE/packaging/systemd/"
 cp "$PACKAGE_ROOT/packaging/systemd/mecfeedmcp.tmpfiles" "$FAKE_PACKAGE/packaging/systemd/"
+cp "$PACKAGE_ROOT/packaging/logrotate/mecfeedmcp-audit" \
+    "$PACKAGE_ROOT/packaging/logrotate/mecfeed-serve-audit" "$FAKE_PACKAGE/packaging/logrotate/"
 cp "$PACKAGE_ROOT/examples/feed.example.json" "$FAKE_PACKAGE/config/feed.json.example"
 install -m 0755 /bin/true "$FAKE_PACKAGE/bin/mecfeed-serve"
 cp "$PACKAGE_ROOT/packaging/systemd/mecfeed-serve.service" "$FAKE_PACKAGE/packaging/systemd/"

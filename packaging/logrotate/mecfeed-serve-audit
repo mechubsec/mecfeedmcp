@@ -1,0 +1,25 @@
+# logrotate fragment for the mecfeed-serve JSON access log.
+#
+# Installed as /etc/logrotate.d/mecfeed-serve-audit (root:root, mode 0644).
+# The path matches --audit-log-file in the packaged systemd unit, which runs as
+# mecfeed-serve:mecfeed-serve with StateDirectory=mecfeed-serve. Adjust
+# paths/retention to your policy.
+#
+# Rename + reopen, not copytruncate: SIGHUP makes the server reopen the file by
+# path, so nothing is lost between a copy and a truncate. The same signal also
+# re-reads the TLS certificate and key, which is safe: they are the files the
+# server is meant to be serving with.
+
+/var/lib/mecfeed-serve/audit.jsonl {
+    daily
+    rotate 14
+    maxsize 100M
+    missingok
+    notifempty
+    compress
+    delaycompress
+    su mecfeed-serve mecfeed-serve
+    postrotate
+        systemctl kill -s HUP mecfeed-serve.service >/dev/null 2>&1 || true
+    endscript
+}

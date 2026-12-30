@@ -328,6 +328,10 @@ require '    --trusted-snapshot-key /etc/mecfeed-serve/snapshot-signing.pub \' p
 # shellcheck disable=SC2016
 require '    --clients-file ${CREDENTIALS_DIRECTORY}/clients.json' packaging/systemd/mecfeed-serve.service
 require 'LoadCredential=clients.json:/etc/mecfeed-serve/clients.json' packaging/systemd/mecfeed-serve.service
+# shellcheck disable=SC1003
+require '    --audit-format json \' packaging/systemd/mecfeed-serve.service
+# shellcheck disable=SC1003,SC2016
+require '    --audit-log-file ${STATE_DIRECTORY}/audit.jsonl \' packaging/systemd/mecfeed-serve.service
 require_contains '--init-snapshot-signing-key' "$installer"
 require_contains '--print-snapshot-signing-public-key' "$installer"
 require_service_directive EnvironmentFile /etc/mecfeedmcp/credentials.env
@@ -349,7 +353,7 @@ require_contains 'systemd-sysusers "$package_dir/packaging/systemd/mecfeedmcp.sy
 # shellcheck disable=SC2016
 require_contains 'systemd-tmpfiles --create "$package_dir/packaging/systemd/mecfeedmcp.tmpfiles"' "$installer"
 require_logical_line \
-    'DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates' \
+    'DEBIAN_FRONTEND=noninteractive apt-get install -y --no-install-recommends curl ca-certificates logrotate' \
     "$installer"
 require_logical_line \
     'apt-get clean' \
