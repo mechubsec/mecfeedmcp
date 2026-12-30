@@ -1,6 +1,7 @@
 //! The feed client list: which client may pull which feed, authenticated by
 //! HTTP Basic or by a pinned client certificate.
 
+use crate::access::Mechanism;
 use anyhow::{Context, Result, bail};
 use axum::http::HeaderValue;
 use base64::{Engine, engine::general_purpose::STANDARD};
@@ -65,6 +66,8 @@ pub(crate) enum Denial {
     FeedNotAllowed {
         /// The identified client.
         client: String,
+        /// How it was identified.
+        mechanism: Mechanism,
     },
 }
 
@@ -83,7 +86,7 @@ impl Denial {
     /// The identified client, when there is one.
     pub(crate) fn client(&self) -> Option<&str> {
         match self {
-            Self::BadPassword { client } | Self::FeedNotAllowed { client } => Some(client),
+            Self::BadPassword { client } | Self::FeedNotAllowed { client, .. } => Some(client),
             _ => None,
         }
     }
@@ -184,7 +187,8 @@ impl Clients {
         Ok(Self { clients })
     }
 
-    /// Decide a request for `feed` (`<format>/<kind>`), returning the allowed client's name.
+    /// Decide a request for `feed` (`<format>/<kind>`), returning the allowed client's name and
+    /// how it was identified.
     ///
     /// # Errors
     ///
@@ -194,7 +198,7 @@ impl Clients {
         peer_cert: Option<&[u8; 32]>,
         authorization: Option<&HeaderValue>,
         feed: &str,
-    ) -> Result<String, Denial> {
+    ) -> Result<(String, Mechanism), Denial> {
         let by_cert = peer_cert.and_then(|fingerprint| {
             self.clients.iter().find(|client| {
                 client
@@ -203,16 +207,27 @@ impl Clients {
             })
         });
         let basic = self.basic_client(authorization);
-        let identified: Vec<&Client> = by_cert
+        // The certificate comes first, so it is what gets reported when both would do.
+        let identified: Vec<(&Client, Mechanism)> = by_cert
+            .map(|client| (client, Mechanism::ClientCert))
             .into_iter()
-            .chain(basic.as_ref().ok().copied())
+            .chain(
+                basic
+                    .as_ref()
+                    .ok()
+                    .map(|client| (*client, Mechanism::Basic)),
+            )
             .collect();
-        if let Some(client) = identified.iter().find(|client| client.feeds.contains(feed)) {
-            return Ok(client.name.clone());
+        if let Some((client, mechanism)) = identified
+            .iter()
+            .find(|(client, _)| client.feeds.contains(feed))
+        {
+            return Ok((client.name.clone(), *mechanism));
         }
-        if let Some(client) = identified.first() {
+        if let Some((client, mechanism)) = identified.first() {
             return Err(Denial::FeedNotAllowed {
                 client: client.name.clone(),
+                mechanism: *mechanism,
             });
         }
         let denial = basic.err().unwrap_or(Denial::NoCredentials);
@@ -292,7 +307,7 @@ fn served_feed(feed: &str) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{Clients, Denial};
+    use super::{Clients, Denial, Mechanism};
     use axum::http::HeaderValue;
     use base64::{Engine, engine::general_purpose::STANDARD};
     use sha2::{Digest, Sha256};
@@ -486,22 +501,31 @@ mod tests {
         let good = basic("panosvm", "s3cret");
         assert_eq!(
             clients.authorize(None, Some(&good), "panos-edl/address"),
-            Ok("panosvm".to_string())
+            Ok(("panosvm".to_string(), Mechanism::Basic))
         );
         assert_eq!(
             clients.authorize(Some(&CERT), None, "junos-dynamic-address/address"),
-            Ok("vsrx-ci".to_string())
+            Ok(("vsrx-ci".to_string(), Mechanism::ClientCert))
         );
         assert_eq!(
             clients.authorize(None, Some(&good), "junos-dynamic-address/address"),
             Err(Denial::FeedNotAllowed {
-                client: "panosvm".to_string()
+                client: "panosvm".to_string(),
+                mechanism: Mechanism::Basic,
             })
         );
         // Either identity suffices when both are presented.
         assert_eq!(
             clients.authorize(Some(&CERT), Some(&good), "panos-edl/domain"),
-            Ok("panosvm".to_string())
+            Ok(("panosvm".to_string(), Mechanism::Basic))
+        );
+        // The certificate is reported when neither identity is allowed the feed.
+        assert_eq!(
+            clients.authorize(Some(&CERT), Some(&good), "panos-edl/prefix"),
+            Err(Denial::FeedNotAllowed {
+                client: "vsrx-ci".to_string(),
+                mechanism: Mechanism::ClientCert,
+            })
         );
     }
 

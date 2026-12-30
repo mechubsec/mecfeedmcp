@@ -601,3 +601,43 @@ fn connections_and_requests_have_separate_budgets() {
     assert_eq!(gate.check_rate(peer.ip(), start), Ok(()));
     assert!(gate.check_rate(peer.ip(), start).is_err());
 }
+
+#[test]
+fn stalled_downloads_write_one_line() {
+    let runtime = tokio::runtime::Builder::new_current_thread()
+        .enable_all()
+        .build()
+        .expect("runtime");
+    let logs = mecmcp_audit::testutil::run_with_capture(|| {
+        runtime.block_on(async {
+            let server = start(ServeLimits {
+                progress_window: Duration::from_millis(300),
+                ..ServeLimits::default()
+            })
+            .await;
+            for _ in 0..2 {
+                let mut stream = server.tls(NEAR).await.expect("tls");
+                send(&mut stream, "/large").await;
+                read_head(&mut stream).await;
+                server.wait_for_open(0).await;
+            }
+        });
+    });
+    let lines: Vec<&str> = logs
+        .lines()
+        .filter(|line| line.contains("download-stalled"))
+        .collect();
+    assert_eq!(lines.len(), 1, "{logs}");
+    for field in [
+        "audit: download closed",
+        "tool=mecfeed-serve",
+        "action=read",
+        "caller= ",
+        "identity_mechanism=none",
+        "authorization=no_auth",
+        "result=error",
+        "client_ip=127.0.0.1",
+    ] {
+        assert!(lines[0].contains(field), "no {field:?} in {}", lines[0]);
+    }
+}

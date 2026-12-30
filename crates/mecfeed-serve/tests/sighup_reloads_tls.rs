@@ -54,8 +54,8 @@ fn serve_command(dir: &Path, port: u16, first: &Issued) -> Command {
         .arg(dir.join("signing.pub"))
         .env("RUST_LOG", "info")
         .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null());
+        .stdout(Stdio::null())
+        .stderr(Stdio::piped());
     command
 }
 
@@ -83,10 +83,11 @@ impl Drop for Server {
 impl Server {
     fn spawn(mut command: Command) -> Self {
         let mut child = command.spawn().unwrap();
-        let stdout = child.stdout.take().unwrap();
+        // Logs go to stderr; a test that pipes nothing just gets no lines.
+        let stderr = child.stderr.take().unwrap();
         let (sender, logs) = mpsc::channel();
         std::thread::spawn(move || {
-            for line in BufReader::new(stdout).lines().map_while(Result::ok) {
+            for line in BufReader::new(stderr).lines().map_while(Result::ok) {
                 let _ = sender.send(line);
             }
         });
@@ -152,21 +153,24 @@ fn connect(port: u16, trusted: &[&Issued], client: Option<&Issued>) -> Option<Tl
 
 /// One keep-alive `GET /healthz`; `true` on a 200.
 fn healthy(tls: &mut Tls) -> bool {
-    if tls
-        .write_all(b"GET /healthz HTTP/1.1\r\nHost: localhost\r\n\r\n")
-        .is_err()
-    {
-        return false;
+    get(tls, "/healthz").starts_with(b"HTTP/1.1 200")
+}
+
+/// One keep-alive `GET`; the response head, or what arrived before a failure.
+fn get(tls: &mut Tls, path: &str) -> Vec<u8> {
+    let request = format!("GET {path} HTTP/1.1\r\nHost: localhost\r\n\r\n");
+    if tls.write_all(request.as_bytes()).is_err() {
+        return Vec::new();
     }
     let mut response = Vec::new();
     let mut chunk = [0; 512];
     while !response.windows(4).any(|window| window == b"\r\n\r\n") {
         match tls.read(&mut chunk) {
-            Ok(0) | Err(_) => return false,
+            Ok(0) | Err(_) => break,
             Ok(read) => response.extend_from_slice(&chunk[..read]),
         }
     }
-    response.starts_with(b"HTTP/1.1 200")
+    response
 }
 
 fn wait_for_listener(port: u16, trusted: &Issued) -> Tls {
@@ -359,4 +363,85 @@ fn sighup_during_startup_does_not_end_the_process() {
     server.wait_for_log(RELOADED);
     wait_for_listener(port, &first);
     server.assert_alive();
+}
+
+/// One request that writes an access line: a path that does not exist.
+fn missing_page(port: u16, trusted: &[&Issued]) {
+    let mut tls = connect(port, trusted, None).expect("handshake");
+    assert!(get(&mut tls, "/nope").starts_with(b"HTTP/1.1 404"));
+}
+
+fn audit_records(path: &Path) -> Vec<serde_json::Value> {
+    std::fs::read_to_string(path)
+        .unwrap()
+        .lines()
+        .map(|line| serde_json::from_str(line).unwrap())
+        .collect()
+}
+
+#[test]
+fn the_audit_file_ignores_rust_log_and_is_reopened_on_sighup() {
+    use std::os::unix::fs::PermissionsExt;
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("feed.json"), r#"{"version":1}"#).unwrap();
+    let (log, rotated) = (
+        dir.path().join("audit.jsonl"),
+        dir.path().join("audit.jsonl.1"),
+    );
+    let (port, first, second) = (free_port(), issue(), issue());
+    let mut command = serve_command(dir.path(), port, &first);
+    command
+        .arg("--allow-anonymous-feeds")
+        .arg("--audit-log-file")
+        .arg(&log)
+        .env("RUST_LOG", "off");
+    let server = Server::spawn(command);
+    wait_for_listener(port, &first);
+    let trusted = [&first, &second];
+
+    missing_page(port, &trusted);
+    let records = audit_records(&log);
+    assert_eq!(records.len(), 1, "{records:?}");
+    assert_eq!(records[0]["target"], "audit");
+    assert_eq!(records[0]["fields"]["status"], 404);
+    assert_eq!(records[0]["fields"]["reason"], "not-found");
+    let mode = std::fs::metadata(&log).unwrap().permissions().mode();
+    assert_eq!(mode & 0o777, 0o600, "{mode:o}");
+
+    std::fs::rename(&log, &rotated).unwrap();
+    let old = std::fs::read(&rotated).unwrap();
+    write_pair(dir.path(), &second, &second);
+    server.hangup();
+    // RUST_LOG=off silences the reload message, so wait for its effect.
+    let deadline = Instant::now() + DEADLINE;
+    while &served_certificate(port, &trusted) != second.cert.der() {
+        assert!(Instant::now() < deadline, "TLS was not reloaded");
+        std::thread::sleep(Duration::from_millis(20));
+    }
+    missing_page(port, &trusted);
+    assert_eq!(audit_records(&log).len(), 1);
+    assert_eq!(std::fs::read(&rotated).unwrap(), old);
+}
+
+#[test]
+fn an_audit_file_that_cannot_be_opened_stops_startup() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join("feed.json"), r#"{"version":1}"#).unwrap();
+    let log = dir.path().join("no-such-dir/audit.jsonl");
+    let mut command = serve_command(dir.path(), free_port(), &issue());
+    command
+        .arg("--allow-anonymous-feeds")
+        .arg("--audit-log-file")
+        .arg(&log);
+    let mut server = Server::spawn(command);
+    let deadline = Instant::now() + DEADLINE;
+    let status = loop {
+        if let Some(status) = server.child.try_wait().unwrap() {
+            break status;
+        }
+        assert!(Instant::now() < deadline, "server started anyway");
+        std::thread::sleep(Duration::from_millis(20));
+    };
+    assert!(!status.success());
+    server.wait_for_log(log.to_str().unwrap());
 }
