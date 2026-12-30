@@ -3,7 +3,7 @@
 `mecfeed-serve` writes one audit line for each feed request: which client asked,
 for which feed, what it was told, and which snapshot version it got.
 
-Status: proposed, not built.
+Status: approved 2026-12-30, using the shared `mecmcp-audit` crate.
 
 ## Goal
 
@@ -13,7 +13,7 @@ An operator can answer three questions from one file:
 - Who was refused, and why?
 - Did anything ask that should not have?
 
-Today only refusals are logged, as plain text on stderr. A successful pull leaves no trace.
+Today only refusals are logged, as plain text on stdout. A successful pull leaves no trace.
 
 ## What "the mecmcp audit pipeline" means here
 
@@ -42,10 +42,10 @@ Fields. The first group keeps mecmcp's names, so one query works on both logs:
 
 | Field | Value |
 |---|---|
-| `caller` | the client's name from `clients.json`; empty if not identified |
-| `identity_mechanism` | `basic`, `client-cert` or `none` |
+| `caller` | the client's name from `clients.json`, also for a wrong password; empty if no listed client was named |
+| `identity_mechanism` | `basic` or `client-cert` once the client has proved who it is, else `none` |
 | `tool`, `action` | `mecfeed-serve`, `read` |
-| `authorization` | `allowed`, `denied`, or `no_auth` with `--allow-anonymous-feeds` |
+| `authorization` | `denied` when refused, `allowed` for an identified client, else `no_auth` |
 | `result` | `ok` (200, 304), `denied` (401, 403, 429, dropped) or `error` (404, 405, 503) |
 | `reason` | the denial reasons used today, or `not-verified`, `no-snapshot`, `not-found`, `method`, `render`, `clock` |
 | `duration_ms` | time to build the response |
@@ -54,7 +54,7 @@ Fields. The first group keeps mecmcp's names, so one query works on both logs:
 | `feed` | for example `panos-edl/address`, or `other` |
 | `status` | the HTTP status |
 | `version`, `snapshot_digest` | the snapshot served, on 200 and 304 |
-| `bytes` | size of the body offered |
+| `bytes` | size of the body offered; 0 for `HEAD` |
 
 **Never logged:** the `Authorization` header, a user name that is not in the client
 list (people type passwords into that field), the raw path, the query, or any other
@@ -72,6 +72,8 @@ ready. If the client then stalls, the `download-stalled` line says so.
   flowing whatever `RUST_LOG` says.
 - `AuditScope`, the helper MCP tools use, does not fit. It can only name a token,
   OAuth or stdio caller, so a Basic or certificate client would be recorded wrongly.
+
+Logs move from stdout to stderr, as in the MCP server. systemd and Docker collect both.
 
 This makes `mecmcp-audit` serve's first mecmcp dependency. It adds 25 crates to the
 binary, all of them already in `Cargo.lock`. It brings no MCP code, HTTP client or second TLS
@@ -97,6 +99,8 @@ go to stderr only.
 **Packaging.**
 
 - The unit adds `--audit-format json --audit-log-file ${STATE_DIRECTORY}/audit.jsonl`.
+- The package gains the logrotate fragments, and the installer adds `logrotate` to its
+  packages. An edited fragment is kept, as edited units are.
 - A logrotate fragment for serve matches the MCP server's: daily, 14 kept, SIGHUP to reopen.
   The installer installs it. Today it does not install the MCP server's fragment either, so
   that log is not rotated unless an operator copies the file; the same change covers both.
