@@ -1956,15 +1956,26 @@ mod tests {
         assert_eq!(open_error_within_five_seconds(fix).to_string(), expected);
     }
 
-    #[tokio::test]
-    async fn a_publish_stands_when_the_record_cannot_be_written() {
-        let fix = fixture();
-        let publisher = open(&fix, true);
-        fs::create_dir_all(record_path(&fix).join("occupied")).expect("dir");
-        publish_values(&publisher, &["1.0.0.1"]).await;
-        assert_eq!(
-            publisher.latest().expect("lock").expect("latest").version,
-            1
+    #[test]
+    fn a_publish_stands_when_the_record_cannot_be_written() {
+        let logs = mecmcp_audit::testutil::run_with_capture(|| {
+            let runtime = tokio::runtime::Builder::new_current_thread()
+                .build()
+                .expect("runtime");
+            runtime.block_on(async {
+                let fix = fixture();
+                let publisher = open(&fix, true);
+                fs::create_dir_all(record_path(&fix).join("occupied")).expect("dir");
+                publish_values(&publisher, &["1.0.0.1"]).await;
+                assert_eq!(
+                    publisher.latest().expect("lock").expect("latest").version,
+                    1
+                );
+            });
+        });
+        assert!(
+            logs.contains("the published version was not recorded"),
+            "{logs}"
         );
     }
 

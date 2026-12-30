@@ -116,16 +116,23 @@ fn version_numbers(dir: &Path) -> Result<Vec<u64>> {
     Ok(numbers)
 }
 
-fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument> {
-    let path = version_dir.join("snapshot.json");
+/// The bytes of a `snapshot.json` of at most `cap` bytes.
+fn read_bounded(source: impl Read, cap: usize) -> Result<Vec<u8>> {
     let mut bytes = Vec::new();
-    open_regular(&path, "snapshot.json")?
-        .take(SNAPSHOT_FILE_MAX_BYTES as u64 + 1)
+    source
+        .take(cap as u64 + 1)
         .read_to_end(&mut bytes)
         .context("reading snapshot.json")?;
-    if bytes.len() > SNAPSHOT_FILE_MAX_BYTES {
+    if bytes.len() > cap {
         bail!("snapshot.json is too large");
     }
+    Ok(bytes)
+}
+
+fn read_snapshot(version_dir: &Path) -> Result<SnapshotDocument> {
+    let path = version_dir.join("snapshot.json");
+    let file = open_regular(&path, "snapshot.json")?;
+    let bytes = read_bounded(file, SNAPSHOT_FILE_MAX_BYTES)?;
     serde_json::from_slice(&bytes).context("parsing snapshot.json")
 }
 

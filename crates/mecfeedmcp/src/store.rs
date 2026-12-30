@@ -96,7 +96,7 @@ pub fn write_snapshot_file(
     }
     fs::create_dir_all(&version_dir).map_err(|_| StoreError::File)?;
     // The new directory entries are synced too, so the version is durable before `current` moves.
-    let published = write_snapshot(&version_dir, document)
+    let published = write_snapshot(&version_dir, document, SNAPSHOT_FILE_MAX_BYTES)
         .and_then(|()| write_signature(&version_dir, signature))
         .and_then(|()| sync_dir(&dir.join("versions")))
         .and_then(|()| sync_dir(dir));
@@ -347,13 +347,17 @@ fn version_dir(dir: &Path, number: u64) -> Result<PathBuf, StoreError> {
     Ok(versions.join(number.to_string()))
 }
 
-fn write_snapshot(version_dir: &Path, document: &SnapshotDocument) -> Result<(), StoreError> {
+fn write_snapshot(
+    version_dir: &Path,
+    document: &SnapshotDocument,
+    cap: usize,
+) -> Result<(), StoreError> {
     let partial = version_dir.join("snapshot.json.partial");
     let final_path = version_dir.join("snapshot.json");
     if is_symlink(&partial) || is_symlink(&final_path) {
         return Err(StoreError::File);
     }
-    let bytes = encode(document, SNAPSHOT_FILE_MAX_BYTES)?;
+    let bytes = encode(document, cap)?;
     write_new(&partial, &bytes, 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
     let read_back = read_snapshot(version_dir)?;
@@ -453,17 +457,45 @@ fn is_symlink(path: &Path) -> bool {
 
 #[cfg(test)]
 mod tests {
-    use super::{ErrorKind, SnapshotDocument, encode, read_capped};
+    use super::{
+        ErrorKind, SnapshotDocument, encode, read_capped, read_published, write_published,
+        write_snapshot,
+    };
 
-    #[test]
-    fn a_document_over_the_size_cap_is_not_encoded() {
-        let document = SnapshotDocument {
+    fn empty_document() -> SnapshotDocument {
+        SnapshotDocument {
             number: 1,
             parent: None,
             content_digest: String::new(),
             digest: String::new(),
             entries: Vec::new(),
-        };
+        }
+    }
+
+    #[test]
+    fn a_snapshot_over_the_size_cap_is_not_written() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        assert!(write_snapshot(dir.path(), &empty_document(), 1).is_err());
+        let mut written = std::fs::read_dir(dir.path()).expect("list");
+        assert!(written.next().is_none());
+    }
+
+    #[test]
+    fn a_leftover_record_file_does_not_block_the_next_record() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let path = dir.path().join("state.published");
+        std::fs::write(dir.path().join("state.published.partial"), "part").expect("write");
+        let digest = "a".repeat(64);
+        write_published(&path, 1, &digest).expect("written");
+        assert_eq!(
+            read_published(&path).expect("read"),
+            Some((1, digest.clone()))
+        );
+    }
+
+    #[test]
+    fn a_document_over_the_size_cap_is_not_encoded() {
+        let document = empty_document();
         let size = encode(&document, usize::MAX).expect("no cap").len();
         assert!(encode(&document, size).is_ok());
         assert!(encode(&document, size - 1).is_err());

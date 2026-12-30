@@ -2457,27 +2457,31 @@ mod tests {
         router(app).layer(MockConnectInfo(SocketAddr::from(([127, 0, 0, 1], 1))))
     }
 
-    #[tokio::test]
-    async fn a_lower_or_removed_current_is_not_served_after_a_verified_set() {
+    #[test]
+    fn a_lower_or_removed_current_is_not_served_after_a_verified_set() {
         let dir = two_version_dir();
         let app = app(dir.path());
-        assert_eq!(status_of(&app).await, StatusCode::OK);
-        let newer = dir.path().join("versions/2");
-        let aside = dir.path().join("aside");
-        let current = dir.path().join("current");
+        let logs = captured(async {
+            assert_eq!(status_of(&app).await, StatusCode::OK);
+            let newer = dir.path().join("versions/2");
+            let aside = dir.path().join("aside");
+            let current = dir.path().join("current");
 
-        std::fs::rename(&newer, &aside).expect("move");
-        std::fs::write(&current, "1\n").expect("write");
-        assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+            std::fs::rename(&newer, &aside).expect("move");
+            std::fs::write(&current, "1\n").expect("write");
+            assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
 
-        std::fs::remove_file(&current).expect("remove");
-        std::fs::rename(dir.path().join("versions"), dir.path().join("kept")).expect("move");
-        assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
+            std::fs::remove_file(&current).expect("remove");
+            std::fs::rename(dir.path().join("versions"), dir.path().join("kept")).expect("move");
+            assert_eq!(status_of(&app).await, StatusCode::SERVICE_UNAVAILABLE);
 
-        std::fs::rename(dir.path().join("kept"), dir.path().join("versions")).expect("move");
-        std::fs::rename(&aside, &newer).expect("move");
-        std::fs::write(&current, "2\n").expect("write");
-        assert_eq!(status_of(&app).await, StatusCode::OK);
+            std::fs::rename(dir.path().join("kept"), dir.path().join("versions")).expect("move");
+            std::fs::rename(&aside, &newer).expect("move");
+            std::fs::write(&current, "2\n").expect("write");
+            assert_eq!(status_of(&app).await, StatusCode::OK);
+        });
+        let behind = "current is behind the version already verified";
+        assert_eq!(logs.matches(behind).count(), 2, "{logs}");
     }
 
     #[tokio::test]

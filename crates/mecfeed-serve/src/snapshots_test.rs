@@ -1,6 +1,6 @@
 //! Reader tests that need `mkfifo`; the file name keeps it out of the packaging ban on spawning processes.
 
-use super::{current_number, read_signature, read_snapshot};
+use super::{current_number, read_bounded, read_signature, read_snapshot};
 use mecfeedmcp_core::{CURRENT_FILE_MAX_BYTES, SNAPSHOT_FILE_MAX_BYTES};
 use std::path::Path;
 
@@ -67,4 +67,11 @@ fn a_current_file_over_the_size_cap_is_refused() {
     std::fs::write(dir.path().join("current"), text).expect("write");
     let root = dir.path().to_path_buf();
     assert!(error_text(move || current_number(&root)).contains("current is too large"));
+}
+
+#[test]
+fn reading_stops_one_byte_past_the_cap() {
+    let mut source = std::io::Read::take(std::io::repeat(b' '), 1000);
+    assert!(read_bounded(&mut source, 10).is_err());
+    assert_eq!(source.limit(), 1000 - 11);
 }
