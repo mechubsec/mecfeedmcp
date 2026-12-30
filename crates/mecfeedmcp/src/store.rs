@@ -133,6 +133,50 @@ pub fn remove_version(dir: &Path, number: u64) -> Result<(), StoreError> {
     Ok(())
 }
 
+/// Largest record of the last published version that is read.
+const PUBLISHED_FILE_MAX_BYTES: usize = 128;
+
+/// The number and digest in the record at `path`. `None` when there is no record.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] when the record is not a readable regular file holding
+/// one `N <digest>` line.
+pub fn read_published(path: &Path) -> Result<Option<(u64, String)>, StoreError> {
+    let bytes = match read_capped(path, PUBLISHED_FILE_MAX_BYTES) {
+        Ok(bytes) => bytes,
+        Err(error) if error.kind() == ErrorKind::NotFound => return Ok(None),
+        Err(_) => return Err(StoreError::File),
+    };
+    let (number, digest) = std::str::from_utf8(&bytes)
+        .ok()
+        .and_then(|text| text.strip_suffix('\n'))
+        .and_then(|line| line.split_once(' '))
+        .ok_or(StoreError::File)?;
+    let well_formed = digest.len() == 64 && digest.bytes().all(|byte| byte.is_ascii_hexdigit());
+    match number.parse::<u64>() {
+        Ok(number) if number > 0 && well_formed => Ok(Some((number, digest.to_string()))),
+        _ => Err(StoreError::File),
+    }
+}
+
+/// Replace the record at `path`, durably and readable by its owner only.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] when the record cannot be written.
+pub fn write_published(path: &Path, number: u64, digest: &str) -> Result<(), StoreError> {
+    let parent = path.parent().ok_or(StoreError::File)?;
+    let mut partial = path.as_os_str().to_owned();
+    partial.push(".partial");
+    let partial = PathBuf::from(partial);
+    // Left behind when a write stopped part way; `write_new` needs the name free.
+    let _ = fs::remove_file(&partial);
+    write_new(&partial, format!("{number} {digest}\n").as_bytes(), 0o600)?;
+    fs::rename(&partial, path).map_err(|_| StoreError::File)?;
+    sync_dir(parent)
+}
+
 fn load_versions(dir: &Path, policy: Policy) -> Result<FeedVersions, StoreError> {
     let numbers = version_numbers(dir)?;
     if !numbers.iter().enumerate().all(|(index, number)| {
@@ -294,7 +338,7 @@ fn write_snapshot(version_dir: &Path, document: &SnapshotDocument) -> Result<(),
         return Err(StoreError::File);
     }
     let bytes = encode(document, SNAPSHOT_FILE_MAX_BYTES)?;
-    write_new(&partial, &bytes)?;
+    write_new(&partial, &bytes, 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
     let read_back = read_snapshot(version_dir)?;
     if read_back.digest != document.digest || read_back.content_digest != document.content_digest {
@@ -324,7 +368,7 @@ fn write_current(dir: &Path, number: u64) -> Result<(), StoreError> {
     if is_symlink(&partial) || is_symlink(&final_path) {
         return Err(StoreError::File);
     }
-    write_new(&partial, format!("{number}\n").as_bytes())?;
+    write_new(&partial, format!("{number}\n").as_bytes(), 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
     sync_dir(dir)?;
     Ok(())
@@ -355,7 +399,7 @@ fn write_signature(version_dir: &Path, signature: &[u8]) -> Result<(), StoreErro
     if is_symlink(&partial) || is_symlink(&final_path) {
         return Err(StoreError::File);
     }
-    write_new(&partial, signature)?;
+    write_new(&partial, signature, 0o640)?;
     fs::rename(&partial, &final_path).map_err(|_| StoreError::File)?;
     let mut read_back = Vec::new();
     File::open(&final_path)
@@ -368,11 +412,11 @@ fn write_signature(version_dir: &Path, signature: &[u8]) -> Result<(), StoreErro
     sync_dir(version_dir)
 }
 
-fn write_new(path: &Path, bytes: &[u8]) -> Result<(), StoreError> {
+fn write_new(path: &Path, bytes: &[u8], mode: u32) -> Result<(), StoreError> {
     let mut file = OpenOptions::new()
         .write(true)
         .create_new(true)
-        .mode(0o640)
+        .mode(mode)
         .open(path)
         .map_err(|_| StoreError::File)?;
     file.write_all(bytes).map_err(|_| StoreError::File)?;

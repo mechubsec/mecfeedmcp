@@ -2,7 +2,7 @@
 //! change-set coordinator accepts the digest and the planned snapshot still
 //! matches.
 
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -68,6 +68,26 @@ pub enum GateError {
         version: u64,
         /// Why it is refused.
         reason: &'static str,
+    },
+    /// The stored log does not hold the version recorded as last published.
+    /// Only [`FeedPublisher::open`] returns this.
+    #[error(
+        "the stored snapshots do not include version {version}, the last one this server \
+         published; to start over on purpose, remove {}",
+        path.display()
+    )]
+    PublishedMissing {
+        /// Number of the recorded version.
+        version: u64,
+        /// The record file.
+        path: PathBuf,
+    },
+    /// The record of the last published version could not be read or written.
+    /// Only [`FeedPublisher::open`] returns this.
+    #[error("the record of the last published version is not usable: {}", path.display())]
+    PublishedRecord {
+        /// The record file.
+        path: PathBuf,
     },
     /// Feed state could not be locked.
     #[error("feed state is unavailable")]
@@ -148,6 +168,8 @@ struct Inner {
     versions: FeedVersions,
     snapshot_dir: std::path::PathBuf,
     signing_key: SigningKey,
+    /// Record of the last published version, beside the change-set state file.
+    published: PathBuf,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -191,9 +213,10 @@ impl FeedPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error when a path, the stored log or the latest version's
-    /// signature is not acceptable. Every snapshot this publisher writes is
-    /// signed with the signing key in `keys`.
+    /// Returns an error when a path, the stored log, the latest version's
+    /// signature or the record of the last published version is not acceptable.
+    /// Every snapshot this publisher writes is signed with the signing key in
+    /// `keys`.
     pub fn open(
         snapshot_dir: &Path,
         state_file: &Path,
@@ -216,12 +239,17 @@ impl FeedPublisher {
         let coordinator =
             ChangesetCoordinator::load(Some(state_file), limits, approval_ttl, lab_mode)
                 .map_err(|_| GateError::Store)?;
+        let mut published = state_file.as_os_str().to_owned();
+        published.push(".published");
+        let published = PathBuf::from(published);
+        check_published(&published, &versions)?;
         Ok(Self {
             coordinator,
             inner: Arc::new(Mutex::new(Inner {
                 versions,
                 snapshot_dir,
                 signing_key: keys.signing,
+                published,
             })),
             device: device.to_string(),
             policy_signature: mutation_policy_signature(POLICY_ID),
@@ -625,6 +653,14 @@ impl DeviceTransaction for FeedTransaction {
             let _ = store::remove_version(&inner.snapshot_dir, document.number);
             return Err(TxError::Store);
         }
+        // The publish stands without its record; the next start writes it.
+        if store::write_published(&inner.published, document.number, &document.digest).is_err() {
+            tracing::error!(
+                version = document.number,
+                path = %inner.published.display(),
+                "the published version was not recorded"
+            );
+        }
         Ok(CommitOutcome::Reconciled {
             succeeded: true,
             job_id: None,
@@ -763,6 +799,33 @@ fn check_principal(value: &str) -> Result<(), GateError> {
         return Err(GateError::Principal);
     }
     Ok(())
+}
+
+/// Require the log to hold the recorded version, and bring the record up to the
+/// latest one.
+fn check_published(record: &Path, versions: &FeedVersions) -> Result<(), GateError> {
+    let unusable = |_| GateError::PublishedRecord {
+        path: record.to_path_buf(),
+    };
+    let published = store::read_published(record).map_err(unusable)?;
+    if let Some((number, digest)) = &published
+        && versions
+            .document(*number)
+            .is_none_or(|document| document.digest != *digest)
+    {
+        return Err(GateError::PublishedMissing {
+            version: *number,
+            path: record.to_path_buf(),
+        });
+    }
+    let Some(latest) = versions.latest() else {
+        return Ok(());
+    };
+    let manifest = latest.manifest();
+    if published.is_some_and(|(number, _)| number == manifest.number()) {
+        return Ok(());
+    }
+    store::write_published(record, manifest.number(), manifest.digest()).map_err(unusable)
 }
 
 fn map_store(error: StoreError) -> GateError {
@@ -1707,5 +1770,174 @@ mod tests {
             .expect_err("stale");
         assert_eq!(err, GateError::Digest);
         assert_eq!(publisher.history().expect("lock").len(), 1);
+    }
+
+    fn record_path(fix: &Fixture) -> std::path::PathBuf {
+        fix.state.with_file_name("changeset-state.json.published")
+    }
+
+    fn record(fix: &Fixture) -> String {
+        fs::read_to_string(record_path(fix)).expect("record")
+    }
+
+    fn record_line(publisher: &FeedPublisher) -> String {
+        let latest = publisher.latest().expect("lock").expect("latest");
+        format!("{} {}\n", latest.version, latest.digest)
+    }
+
+    fn missing(fix: &Fixture, version: u64) -> String {
+        format!(
+            "the stored snapshots do not include version {version}, the last one this server \
+             published; to start over on purpose, remove {}",
+            record_path(fix).display()
+        )
+    }
+
+    fn copy_dir(from: &std::path::Path, to: &std::path::Path) {
+        fs::create_dir_all(to).expect("dir");
+        for entry in fs::read_dir(from).expect("list") {
+            let entry = entry.expect("entry");
+            let target = to.join(entry.file_name());
+            if entry.file_type().expect("type").is_dir() {
+                copy_dir(&entry.path(), &target);
+            } else {
+                fs::copy(entry.path(), target).expect("copy");
+            }
+        }
+    }
+
+    #[tokio::test]
+    async fn each_publish_is_recorded_with_mode_0600() {
+        let fix = fixture();
+        let publisher = open(&fix, true);
+        assert!(!record_path(&fix).exists(), "nothing published yet");
+        for value in ["1.0.0.1", "1.0.0.2"] {
+            publish_values(&publisher, &[value]).await;
+            assert_eq!(record(&fix), record_line(&publisher));
+        }
+        let mode = fs::metadata(record_path(&fix))
+            .expect("metadata")
+            .permissions()
+            .mode();
+        assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn a_set_older_than_the_record_is_refused() {
+        let fix = fixture();
+        let publisher = open(&fix, true);
+        publish_values(&publisher, &["1.0.0.1"]).await;
+        let older = fix.snapshots.with_file_name("older");
+        copy_dir(&fix.snapshots, &older);
+        publish_values(&publisher, &["1.0.0.2"]).await;
+        drop(publisher);
+        fs::remove_dir_all(&fix.snapshots).expect("remove");
+        copy_dir(&older, &fix.snapshots);
+        assert_eq!(open_error(&fix).to_string(), missing(&fix, 2));
+        fs::remove_file(record_path(&fix)).expect("remove");
+        let publisher = open(&fix, true);
+        assert_eq!(record(&fix), record_line(&publisher));
+    }
+
+    #[tokio::test]
+    async fn an_emptied_directory_is_refused_while_the_record_remains() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        fs::remove_dir_all(&fix.snapshots).expect("remove");
+        assert_eq!(open_error(&fix).to_string(), missing(&fix, 1));
+    }
+
+    #[tokio::test]
+    async fn a_set_with_another_history_is_refused() {
+        for length in [1, 2] {
+            let fix = fixture();
+            publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+            let kept = record(&fix);
+            fs::remove_dir_all(&fix.snapshots).expect("remove");
+            fs::remove_file(record_path(&fix)).expect("remove");
+            publish_values(&open(&fix, true), &["1.0.0.8", "1.0.0.9"][..length]).await;
+            fs::write(record_path(&fix), kept).expect("write");
+            assert_eq!(open_error(&fix).to_string(), missing(&fix, 1), "{length}");
+        }
+    }
+
+    #[tokio::test]
+    async fn a_first_start_and_an_older_record_are_brought_up_to_date() {
+        let fix = fixture();
+        let publisher = open(&fix, true);
+        publish_values(&publisher, &["1.0.0.1"]).await;
+        let first = record(&fix);
+        publish_values(&publisher, &["1.0.0.2"]).await;
+        let second = record_line(&publisher);
+        drop(publisher);
+        fs::remove_file(record_path(&fix)).expect("remove");
+        drop(open(&fix, true));
+        assert_eq!(record(&fix), second);
+        fs::write(record_path(&fix), first).expect("write");
+        drop(open(&fix, true));
+        assert_eq!(record(&fix), second);
+    }
+
+    #[tokio::test]
+    async fn a_rollback_restarts() {
+        let fix = fixture();
+        let publisher = open(&fix, true);
+        publish_values(&publisher, &["1.0.0.1", "1.0.0.2"]).await;
+        let plan = publisher
+            .stage_rollback("alice", 1, 2, NOW)
+            .await
+            .expect("plan");
+        publisher
+            .apply("alice", &attr(), &plan.change_set_id, &plan.digest, NOW)
+            .await
+            .expect("apply");
+        let line = record_line(&publisher);
+        assert!(line.starts_with("3 "), "{line}");
+        drop(publisher);
+        drop(open(&fix, true));
+        assert_eq!(record(&fix), line);
+    }
+
+    #[tokio::test]
+    async fn an_unusable_record_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1"]).await;
+        let good = record(&fix);
+        let path = record_path(&fix);
+        let expected = format!(
+            "the record of the last published version is not usable: {}",
+            path.display()
+        );
+        for text in [
+            "",
+            "1\n",
+            "1 short\n",
+            good.trim_end(),
+            &good.replacen('1', "0", 1),
+            &format!("{good}{good}"),
+        ] {
+            fs::write(&path, text).expect("write");
+            assert_eq!(open_error(&fix).to_string(), expected, "{text:?}");
+        }
+        let moved = fix.state.with_file_name("moved");
+        fs::write(&moved, &good).expect("write");
+        fs::remove_file(&path).expect("remove");
+        std::os::unix::fs::symlink(&moved, &path).expect("symlink");
+        assert_eq!(open_error(&fix).to_string(), expected);
+        fs::remove_file(&path).expect("remove");
+        make_fifo(&path);
+        assert_eq!(open_error_within_five_seconds(fix).to_string(), expected);
+    }
+
+    #[tokio::test]
+    async fn a_publish_stands_when_the_record_cannot_be_written() {
+        let fix = fixture();
+        let publisher = open(&fix, true);
+        fs::create_dir_all(record_path(&fix).join("occupied")).expect("dir");
+        publish_values(&publisher, &["1.0.0.1"]).await;
+        assert_eq!(
+            publisher.latest().expect("lock").expect("latest").version,
+            1
+        );
     }
 }
