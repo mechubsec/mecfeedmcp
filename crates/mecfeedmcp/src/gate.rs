@@ -240,12 +240,17 @@ impl FeedPublisher {
     pub async fn plan(
         &self,
         owner: &str,
-        proposal: Proposal,
+        mut proposal: Proposal,
         now: i64,
     ) -> Result<PlanReceipt, GateError> {
         check_principal(owner)?;
         let (fingerprint, planned, action) = {
             let inner = self.lock()?;
+            // Inspect and apply plan again at a later time and must get this digest.
+            let default_expiry = inner.versions.policy().default_expiry(now);
+            for entry in &mut proposal.entries {
+                entry.expires_at = entry.expires_at.or(default_expiry);
+            }
             let planned = inner.versions.plan(&proposal, now).map_err(map_version)?;
             let action = FeedAction::Publish {
                 snapshot_digest: planned.digest().to_string(),
@@ -1357,6 +1362,37 @@ mod tests {
             .await
             .expect_err("unknown");
         assert_eq!(err, GateError::Conflict);
+    }
+
+    #[tokio::test]
+    async fn a_default_expiry_is_fixed_when_the_change_is_planned() {
+        let fix = fixture();
+        let publisher = open(&fix, false);
+        let mut proposal = one("1.0.0.1");
+        proposal.entries[0].expires_at = None;
+        let plan = publisher.plan("alice", proposal, NOW).await.expect("plan");
+        let view = publisher
+            .inspect(&plan.change_set_id, NOW + 1)
+            .await
+            .expect("inspect one second later");
+        assert_eq!(view.snapshot_digest, plan.snapshot_digest);
+        publisher
+            .approve("bob", true, &plan.change_set_id, &plan.digest)
+            .await
+            .expect("approve");
+        let published = publisher
+            .apply(
+                "alice",
+                &attr(),
+                &plan.change_set_id,
+                &plan.digest,
+                NOW + 60,
+            )
+            .await
+            .expect("apply one minute later");
+        assert_eq!(published.digest, plan.snapshot_digest);
+        let latest = publisher.latest().expect("lock").expect("latest");
+        assert_eq!(latest.entries[0].expires_at, NOW + WEEK);
     }
 
     #[tokio::test]

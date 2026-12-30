@@ -123,6 +123,12 @@ impl Policy {
         self.max_entries
     }
 
+    /// Expiry of an entry that names none, admitted at `now`. `None` on overflow.
+    #[must_use]
+    pub fn default_expiry(&self, now: i64) -> Option<i64> {
+        now.checked_add(self.default_ttl_secs)
+    }
+
     /// Whether an entry may opt into a shorter prefix.
     #[must_use]
     pub fn permit_explicit_broad(&self) -> bool {
@@ -508,9 +514,7 @@ fn metadata(entry: &ProposedEntry, policy: &Policy, now: i64) -> Result<Meta, En
     }
     let expires_at = match entry.expires_at {
         Some(value) => value,
-        None => now
-            .checked_add(policy.default_ttl_secs)
-            .ok_or(EntryError::Timestamp)?,
+        None => policy.default_expiry(now).ok_or(EntryError::Timestamp)?,
     };
     if expires_at <= now || expires_at < entry.last_seen {
         return Err(EntryError::Expiry);
