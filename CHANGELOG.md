@@ -5,14 +5,13 @@
 - SIGHUP reloads the MCP server's listener TLS certificate and key, so a renewal no longer needs a restart (mechubsec/mecmcp#697). New handshakes get the new pair and open connections stay up. If the new pair is unusable the old one keeps serving and an error is logged.
 - SIGHUP (`systemctl reload mecfeed-serve`) re-reads `--tls-cert`, `--tls-key` and `--client-ca` in `mecfeed-serve` (mechubsec/mecfeedmcp#71). New handshakes get the new files and open connections stay up. If they are unusable or do not match, the previous ones keep serving and an error is logged. An existing install needs the new unit (`MECFEEDMCP_FORCE_UNIT=1`) for `systemctl reload`.
 - The rustls crypto provider is aws-lc-rs (installed explicitly at startup), not ring: TLS now offers the X25519MLKEM768 hybrid post-quantum key exchange by default, and `ring` is out of the dependency graph.
-- **Behaviour change:** `--lab-mode` is the shared mecmcp flag and approves a change set on creation (a `LabMode` waiver, `approver` null), so `plan_feed_change` and `rollback_feed` return an already-approved change. Calling `approve_feed_change` after planning is no longer needed and is refused because the set is already approved. Outside lab mode nothing changes. mecmcp is pinned at v0.41.0.
+- **Behaviour change:** `--lab-mode` is the shared mecmcp flag and approves a change set on creation (a `LabMode` waiver, `approver` null), so `plan_feed_change` and `rollback_feed` return an already-approved change. Calling `approve_feed_change` after planning is no longer needed and is refused because the set is already approved. Outside lab mode nothing changes. mecmcp is pinned at v0.42.0.
 - Workspace scaffold: `mecfeedmcp-core`, `mecfeedmcp`, `mecfeed-serve`.
 - CI, cargo-deny, cargo-audit, gitleaks, CodeQL, packaging conformance.
-- Distroless images and the mecmcp v0.28.1 release pipeline.
+- Distroless images and the mecmcp v0.40.0 release pipeline.
 - Images for `linux/amd64` and `linux/arm64`, each built on a native runner; the
   post-release Trivy scan covers both (mechubsec/rustjunosmcp#648).
 - Images run on `distroless/base-nossl-debian13` (plus `libgcc_s.so.1` and its dpkg record), not `cc-debian13`, so they carry no `libssl3t64` or its unfixed CVE-2026-124709.
-- Empty MCP tool surface and empty read-only feed server. Not usable in production.
 - Indicator checks reject special-purpose ranges and overly broad prefixes.
 - `mecfeedmcp-core` admits indicators, versions immutable snapshots, and renders vendor feed documents.
 - A domain's final label must start with a letter. Publishing re-checks the live set, and republishing an earlier snapshot names that snapshot and the current latest.
