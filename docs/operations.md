@@ -138,7 +138,8 @@ mecfeed-serve`) that sets an empty `ExecStart=` and then the full new
      && printf '%s\n' "$pub" | install -o root -g mecfeedmcp -m 0640 /dev/stdin /etc/mecfeedmcp/<old-name>.pub
    ```
 
-   Copy the MCP unit's current `ExecStart` (from `systemctl cat mecfeedmcp`)
+   If the old key is gone, copy its `.pub` from `/etc/mecfeed-serve` instead, with
+   the same owner and mode. Copy the MCP unit's current `ExecStart` (from `systemctl cat mecfeedmcp`)
    into the drop-in, change `--snapshot-signing-key-file` to the new key and add
    `--trusted-snapshot-key /etc/mecfeedmcp/<old-name>.pub`, then
    `systemctl daemon-reload` and restart it. Without the old public key it does not
@@ -200,8 +201,8 @@ loopback only).
    `sudo rm -r next`.
 
 Upgrading from an earlier build. The MCP server and `mecfeed-serve` do not accept
-snapshots written before versions were signed and linked to their parent. Set the
-old ones aside and publish the feed again. `mecfeed-serve` answers 404 until the
+snapshots written by earlier builds. Set the old ones aside and publish the feed
+again. `mecfeed-serve` answers 404 until the
 first publish.
 
 With systemd/LXC:
@@ -213,7 +214,7 @@ With systemd/LXC:
    `/etc/systemd/system/<unit>.service.d/` survive, direct edits do not. Diff the
    installed units against `packaging/systemd/` first and move local changes into
    drop-ins.
-3. Set the old snapshots aside:
+3. Set the old snapshots aside. Skip this if `/var/lib/mecfeed-snapshots` is empty:
 
    ```sh
    mkdir -m 0700 /var/lib/mecfeed-snapshots-old
