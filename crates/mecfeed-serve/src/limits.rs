@@ -37,7 +37,8 @@ const MAX_HEADER_BYTES: usize = 16 * 1024;
 const NOTE_INTERVAL: Duration = Duration::from_secs(60);
 /// Most entries kept in each per-address map.
 const MAP_CAPACITY: usize = 4096;
-/// Most address-and-reason lines in one minute.
+/// Most address-and-reason lines in one minute, for each of the two classes: refusals from
+/// outside the allowed ranges, and all others.
 const NOTED_CAPACITY: usize = 256;
 
 /// The listener's limits. Tests pass short values.
@@ -78,6 +79,11 @@ impl Default for ServeLimits {
     }
 }
 
+/// Whether `reason` is the refusal of an address outside the allowed ranges.
+fn outside_ranges(reason: &str) -> bool {
+    reason == "cidr"
+}
+
 /// One IPv4 address or one IPv6 /64; an IPv4-mapped address counts as IPv4.
 fn address_key(address: IpAddr) -> IpAddr {
     match address.to_canonical() {
@@ -115,8 +121,9 @@ pub(crate) struct Gate {
     pub(crate) limits: ServeLimits,
     open: Mutex<HashMap<IpAddr, usize>>,
     noted: Mutex<HashMap<(IpAddr, &'static str), Instant>>,
-    /// When the line saying that no more refusals are logged was last written.
-    overflow_noted: Mutex<Option<Instant>>,
+    /// When each class last got the line saying that no more refusals are logged,
+    /// indexed by [`outside_ranges`].
+    overflow_noted: Mutex<[Option<Instant>; 2]>,
     buckets: Mutex<HashMap<IpAddr, Bucket>>,
     connection_buckets: Mutex<HashMap<IpAddr, Bucket>>,
 }
@@ -175,7 +182,7 @@ impl Gate {
     }
 
     /// Log a refused or closed connection, at most once per address and reason per minute,
-    /// and at most `NOTED_CAPACITY` such lines a minute.
+    /// and at most `NOTED_CAPACITY` such lines a minute in each class.
     pub(crate) fn note(&self, address: IpAddr, reason: &'static str) {
         self.note_at(address, reason, Instant::now());
     }
@@ -190,11 +197,16 @@ impl Gate {
         {
             return false;
         }
-        if noted.len() >= NOTED_CAPACITY && !noted.contains_key(&key) {
+        if !noted.contains_key(&key) {
             noted.retain(|_, last| now.saturating_duration_since(*last) < NOTE_INTERVAL);
-            if noted.len() >= NOTED_CAPACITY {
+            let class = outside_ranges(reason);
+            let held = noted
+                .keys()
+                .filter(|(_, held)| outside_ranges(held) == class)
+                .count();
+            if held >= NOTED_CAPACITY {
                 drop(noted);
-                self.note_overflow(now);
+                self.note_overflow(class, now);
                 return false;
             }
         }
@@ -222,16 +234,22 @@ impl Gate {
         true
     }
 
-    /// Say once per interval that further refusals are not logged.
-    fn note_overflow(&self, now: Instant) {
-        let mut last = self
+    /// Say once per interval that further refusals of one class are not logged.
+    fn note_overflow(&self, outside: bool, now: Instant) {
+        let mut noted = self
             .overflow_noted
             .lock()
             .unwrap_or_else(PoisonError::into_inner);
+        let last = &mut noted[usize::from(outside)];
         if last.is_some_and(|last| now.saturating_duration_since(last) < NOTE_INTERVAL) {
             return;
         }
         *last = Some(now);
+        let message = if outside {
+            "further refusals from outside --allow-cidr are not logged this minute"
+        } else {
+            "further refusals are not logged this minute"
+        };
         tracing::warn!(
             target: "audit",
             caller = %"",
@@ -242,7 +260,7 @@ impl Gate {
             result = %"denied",
             reason = %"log-limit",
             client_ip = %"",
-            "further refusals are not logged this minute"
+            "{message}"
         );
     }
 

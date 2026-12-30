@@ -524,6 +524,35 @@ fn a_noted_address_keeps_its_own_interval_when_the_minute_is_full() {
     assert!(gate.note_at(numbered(9999), "cidr", later + NOTE_INTERVAL));
 }
 
+#[test]
+fn refusals_from_outside_the_allowed_ranges_have_their_own_places() {
+    let numbered = |number: usize| IpAddr::V4(Ipv4Addr::from(number as u32));
+    for (filled, other, summary) in [
+        (
+            "cidr",
+            "rate",
+            "further refusals from outside --allow-cidr are not logged this minute",
+        ),
+        (
+            "rate",
+            "cidr",
+            "further refusals are not logged this minute",
+        ),
+    ] {
+        let gate = Gate::new(Vec::new(), ServeLimits::default());
+        let base = Instant::now();
+        let logs = mecmcp_audit::testutil::run_with_capture(|| {
+            for number in 0..NOTED_CAPACITY {
+                assert!(gate.note_at(numbered(number), filled, base));
+            }
+            assert!(!gate.note_at(numbered(9999), filled, base));
+            assert!(gate.note_at(numbered(9999), other, base), "{other}");
+        });
+        assert_eq!(logs.matches(summary).count(), 1, "{filled}");
+        assert_eq!(logs.matches("reason=log-limit").count(), 1, "{filled}");
+    }
+}
+
 fn per_minute(requests: u32) -> Arc<Gate> {
     let requests_per_minute = NonZeroU32::new(requests).expect("rate");
     Gate::new(
