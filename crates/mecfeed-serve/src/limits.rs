@@ -58,6 +58,8 @@ pub(crate) struct ServeLimits {
     /// Requests per minute from one address, which is also the burst. New connections
     /// have a separate budget of the same size.
     pub(crate) requests_per_minute: NonZeroU32,
+    /// Time before a snapshot load that failed for one `current` value is tried again.
+    pub(crate) load_retry: Duration,
 }
 
 impl Default for ServeLimits {
@@ -71,6 +73,7 @@ impl Default for ServeLimits {
             // About half a socket-writable lump (~63 KB), so one lump satisfies a window.
             progress_bytes: 32 * 1024,
             requests_per_minute: NonZeroU32::MIN.saturating_add(59),
+            load_retry: Duration::from_secs(5),
         }
     }
 }
