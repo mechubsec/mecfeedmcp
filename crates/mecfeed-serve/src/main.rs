@@ -1746,6 +1746,57 @@ mod tests {
         );
     }
 
+    /// Move the second row into the first row's source label; digest unchanged.
+    fn fold_second_row(
+        mut document: mecfeedmcp_core::SnapshotDocument,
+    ) -> mecfeedmcp_core::SnapshotDocument {
+        let second = document.entries.remove(1);
+        let first = &mut document.entries[0];
+        first.source = format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\nip\t{}\t{}",
+            first.source,
+            first.confidence,
+            first.first_seen,
+            first.last_seen,
+            first.expires_at,
+            u8::from(first.broad_explicit),
+            second.value,
+            second.source
+        );
+        first.confidence = second.confidence;
+        first.first_seen = second.first_seen;
+        first.last_seen = second.last_seen;
+        first.expires_at = second.expires_at;
+        first.broad_explicit = second.broad_explicit;
+        document
+    }
+
+    #[tokio::test]
+    async fn a_row_merged_into_another_is_refused() {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let at = now();
+        let mut versions = feed_versions();
+        publish(
+            &mut versions,
+            at,
+            vec![
+                entry(IndicatorKind::Ip, "1.0.0.1", at, at + DAY),
+                entry(IndicatorKind::Ip, "1.0.0.2", at, at + DAY),
+            ],
+        );
+        write_layout(dir.path(), &versions, 1, 1);
+        let folded = fold_second_row(versions.document(1).expect("document"));
+        std::fs::write(
+            dir.path().join("versions/1/snapshot.json"),
+            serde_json::to_vec(&folded).expect("serialize"),
+        )
+        .expect("write snapshot");
+        assert_eq!(
+            status_of(&app(dir.path())).await,
+            StatusCode::SERVICE_UNAVAILABLE
+        );
+    }
+
     #[tokio::test]
     async fn a_bad_historical_signature_is_not_read() {
         let dir = two_version_dir();

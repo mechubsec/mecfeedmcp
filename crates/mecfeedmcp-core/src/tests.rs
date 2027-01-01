@@ -945,3 +945,46 @@ fn stored_source_labels_are_screened_like_new_ones() {
         );
     }
 }
+
+/// Move the second row into the first row's source label; digest unchanged.
+fn fold_second_row(
+    mut document: crate::version::SnapshotDocument,
+) -> crate::version::SnapshotDocument {
+    let second = document.entries.remove(1);
+    let first = &mut document.entries[0];
+    first.source = format!(
+        "{}\t{}\t{}\t{}\t{}\t{}\nip\t{}\t{}",
+        first.source,
+        first.confidence,
+        first.first_seen,
+        first.last_seen,
+        first.expires_at,
+        u8::from(first.broad_explicit),
+        second.value,
+        second.source
+    );
+    first.confidence = second.confidence;
+    first.first_seen = second.first_seen;
+    first.last_seen = second.last_seen;
+    first.expires_at = second.expires_at;
+    first.broad_explicit = second.broad_explicit;
+    document
+}
+
+#[test]
+fn a_row_merged_into_another_is_refused() {
+    let mut feed = FeedVersions::open(empty_policy());
+    feed.publish(
+        &proposal(vec![
+            entry(IndicatorKind::Ip, "1.0.0.1"),
+            entry(IndicatorKind::Ip, "1.0.0.2"),
+        ]),
+        NOW,
+    )
+    .expect("publish");
+    let folded = fold_second_row(feed.document(1).expect("document"));
+    assert_eq!(
+        FeedVersions::open(empty_policy()).import_document(folded, NOW),
+        Err(VersionError::Row)
+    );
+}

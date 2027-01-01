@@ -1092,6 +1092,42 @@ mod tests {
         assert_eq!(open_error(&fix), refused(1, "a row is not accepted"));
     }
 
+    /// Move the second row into the first row's source label; digest unchanged.
+    fn fold_second_row(
+        mut document: mecfeedmcp_core::SnapshotDocument,
+    ) -> mecfeedmcp_core::SnapshotDocument {
+        let second = document.entries.remove(1);
+        let first = &mut document.entries[0];
+        first.source = format!(
+            "{}\t{}\t{}\t{}\t{}\t{}\nip\t{}\t{}",
+            first.source,
+            first.confidence,
+            first.first_seen,
+            first.last_seen,
+            first.expires_at,
+            u8::from(first.broad_explicit),
+            second.value,
+            second.source
+        );
+        first.confidence = second.confidence;
+        first.first_seen = second.first_seen;
+        first.last_seen = second.last_seen;
+        first.expires_at = second.expires_at;
+        first.broad_explicit = second.broad_explicit;
+        document
+    }
+
+    #[tokio::test]
+    async fn a_row_merged_into_another_is_refused() {
+        let fix = fixture();
+        publish_values(&open(&fix, true), &["1.0.0.1", "1.0.0.2"]).await;
+        let path = fix.snapshots.join("versions/2/snapshot.json");
+        let document = serde_json::from_slice(&fs::read(&path).expect("read")).expect("document");
+        let folded = fold_second_row(document);
+        fs::write(&path, serde_json::to_vec(&folded).expect("serialize")).expect("write");
+        assert_eq!(open_error(&fix), refused(2, "a row is not accepted"));
+    }
+
     #[tokio::test]
     async fn a_missing_signature_is_refused() {
         let fix = fixture();
