@@ -38,6 +38,7 @@
 - The MCP server checks the stored snapshots again before each publish and refuses when they changed. See docs/operations.md, "Stored snapshots changed".
 - The MCP server names a version whose publish did not finish, and docs/operations.md has the repair steps.
 - `mecfeed-serve` retries a snapshot set that does not verify every 5 seconds at most, writes at most 256 refusal lines a minute (and 256 for hosts outside `--allow-cidr`), escapes and shortens error text in its log, and sends the real `Content-Length` on HEAD.
+- A refused `plan_feed_change` or `rollback_feed` names the entry and the rule, for example `feed change was not admitted: entry 1: indicator is in a reserved range`. Positions count from 0. The text never repeats the indicator.
 - Docs: a threat model for `mecfeed-serve` (`docs/threat-model.md`).
 - Docs: README `Install with your agent` prompt and `guides/agent-install.md`. The guide stops while the project has no usable release.
 - Docs: the end-to-end lab validation with MISP, PAN-OS and vSRX (`docs/lab-validation.md`).

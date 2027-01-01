@@ -50,7 +50,7 @@ Serve's `ETag` for the address feed, as PAN-OS reported it:
 | For one refresh after a download that changed the entries, the SRX reports feed status `255`, then `10`; the download itself is logged as succeeded | Junos behaviour | Handled in [rustjunosmcp#818](https://github.com/mechubsec/rustjunosmcp/pull/818) |
 | An SSL profile whose CA profile has no loaded certificate fails the commit check, and the MCP change set says only `configuration check-out failed` | `rustjunosmcp` error detail | Open; the load order is in [#88](https://github.com/mechubsec/mecfeedmcp/pull/88) |
 | Neither firewall sent a conditional request: every fetch was a 200 with the full body | behaviour | Noted in [reference](reference.md) |
-| A refused plan says only `feed change was not admitted`, not which entry or rule | `mecfeedmcp` | Open |
+| A refused plan says only `feed change was not admitted`, not which entry or rule | `mecfeedmcp` | Fixed after this run |
 
 ## Repeat the run
 
