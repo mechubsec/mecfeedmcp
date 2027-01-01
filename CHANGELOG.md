@@ -2,6 +2,7 @@
 
 ## 0.1.0 — unreleased
 
+- `mecfeed-serve --generate-basic-password` prints 32 hexadecimal characters (128 random bits) instead of 43 base64url characters, which Junos refuses as a feed-server password. Passwords already in `clients.json` keep working; an SRX needs a new one. The SRX subscription steps in `docs/operations.md` are corrected: Junos needs a `path` on each feed.
 - SIGHUP reloads the MCP server's listener TLS certificate and key, so a renewal no longer needs a restart (mechubsec/mecmcp#697). New handshakes get the new pair and open connections stay up. If the new pair is unusable the old one keeps serving and an error is logged.
 - SIGHUP (`systemctl reload mecfeed-serve`) re-reads `--tls-cert`, `--tls-key` and `--client-ca` in `mecfeed-serve` (mechubsec/mecfeedmcp#71). New handshakes get the new files and open connections stay up. If they are unusable or do not match, the previous ones keep serving and an error is logged. An existing install needs the new unit (`MECFEEDMCP_FORCE_UNIT=1`) for `systemctl reload`.
 - The rustls crypto provider is aws-lc-rs (installed explicitly at startup), not ring: TLS now offers the X25519MLKEM768 hybrid post-quantum key exchange by default, and `ring` is out of the dependency graph.

@@ -58,7 +58,7 @@ Names in `code` are tests, unless they are clearly flags or paths.
 | N2 asks for a feed | Basic password or pinned client certificate. Each client has its own list of feeds. | `feeds_need_a_listed_client_and_unknown_paths_do_not_leak`, `path_variants_never_serve_without_credentials`, fuzzing |
 | N3 asks for a feed it is not listed for | 403 | `basic_and_certificate_clients_are_authorized_per_feed`, fuzzing |
 | N2 uses another certificate from the same CA | The exact certificate is pinned; the CA alone is not enough. | `a_ca_signed_but_unlisted_certificate_is_401` |
-| N2 guesses passwords | Generated passwords have 256 random bits. 60 requests a minute per address after a burst of 60, failures included. | `failed_logins_and_unknown_paths_count_toward_the_rate` |
+| N2 guesses passwords | Generated passwords have 128 random bits. 60 requests a minute per address after a burst of 60, failures included. | `failed_logins_and_unknown_paths_count_toward_the_rate` |
 | N2 learns which feeds or clients exist | The 401 is the same whether or not the feed exists, and does not say what was wrong. Password hashes are compared in constant time, also for unknown names. | `feeds_need_a_listed_client_and_unknown_paths_do_not_leak`, fuzzing; timing by reading |
 | N4 reads or changes traffic | TLS 1.2 or 1.3 only. There is no plaintext mode. | by construction |
 

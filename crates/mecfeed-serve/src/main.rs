@@ -24,7 +24,6 @@ use axum::{
     routing::any,
 };
 use axum_server::tls_rustls::RustlsConfig;
-use base64::Engine;
 use clap::Parser;
 use clients::{Clients, Denial};
 use ipnet::IpNet;
@@ -362,13 +361,14 @@ fn check_client_ca(clients: Option<&Clients>, client_ca: Option<&std::path::Path
     Ok(())
 }
 
-/// A new Basic password (32 random bytes, base64url without padding) and its `basic_sha256`.
+/// A new Basic password (16 random bytes as hex) and its `basic_sha256`. Junos takes at
+/// most 32 characters, letters and digits only.
 fn generate_basic_password(random: &dyn rustls::crypto::SecureRandom) -> Result<(String, String)> {
-    let mut bytes = [0u8; 32];
+    let mut bytes = [0u8; 16];
     random
         .fill(&mut bytes)
         .map_err(|_| anyhow::anyhow!("no secure random source"))?;
-    let password = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(bytes);
+    let password = hex(&bytes);
     let digest = hex(&Sha256::digest(password.as_bytes()));
     Ok((password, digest))
 }
@@ -1075,12 +1075,9 @@ mod tests {
     fn generated_password_matches_its_hash() {
         let random = rustls::crypto::aws_lc_rs::default_provider().secure_random;
         let (password, digest) = super::generate_basic_password(random).expect("password");
-        assert_eq!(password.len(), 43);
-        assert!(
-            password
-                .bytes()
-                .all(|byte| byte.is_ascii_alphanumeric() || byte == b'-' || byte == b'_')
-        );
+        // Junos accepts at most 32 characters, letters and digits only.
+        assert_eq!(password.len(), 32);
+        assert!(password.bytes().all(|byte| byte.is_ascii_alphanumeric()));
         assert_eq!(digest, hex(&Sha256::digest(password.as_bytes())));
         let (other, _) = super::generate_basic_password(random).expect("password");
         assert_ne!(password, other);
