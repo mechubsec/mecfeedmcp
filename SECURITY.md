@@ -27,6 +27,9 @@ write or serve an unverified snapshot, and credential handling issues.
 
 ## Security boundaries
 
+The threats to `mecfeed-serve`, what stops them and what does not are in
+[docs/threat-model.md](https://github.com/mechubsec/mecfeedmcp/blob/main/docs/threat-model.md).
+
 - Feed-source credentials are external environment values, never configuration
   fields, MCP arguments, or audit metadata.
 - Deterministic validators decide which indicators may enter a feed. Model
