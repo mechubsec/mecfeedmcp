@@ -40,3 +40,4 @@
 - `mecfeed-serve` retries a snapshot set that does not verify every 5 seconds at most, writes at most 256 refusal lines a minute (and 256 for hosts outside `--allow-cidr`), escapes and shortens error text in its log, and sends the real `Content-Length` on HEAD.
 - Docs: a threat model for `mecfeed-serve` (`docs/threat-model.md`).
 - Docs: README `Install with your agent` prompt and `guides/agent-install.md`. The guide stops while the project has no usable release.
+- Docs: the end-to-end lab validation with MISP, PAN-OS and vSRX (`docs/lab-validation.md`).
