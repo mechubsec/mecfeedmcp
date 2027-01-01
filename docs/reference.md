@@ -49,6 +49,8 @@ A token with `--tools '*'` can call only the read tools; `plan_feed_change`, `ap
 
 Feeds are at `/feeds/<format>/<kind>`. Formats: `panos-edl` (PAN-OS External Dynamic List), `junos-dynamic-address` (SRX dynamic address), `fortigate-threat-feed` (FortiGate external threat feed) and `opnsense-url-table` (OPNsense URL table alias). Kinds: `address`, `prefix`, `domain`; Junos has no `domain` feed. Each firewall needs a one-time subscription.
 
+The `fortigate-threat-feed` and `opnsense-url-table` formats are untested on devices. Their device runs are tracked, with OpenCTI as a source, in [#92](https://github.com/mechubsec/mecfeedmcp/issues/92) and are not part of 0.1.0.
+
 ## `mecfeed-serve` security design
 
 - Rust with rustls (no OpenSSL) and `#![forbid(unsafe_code)]`; `cargo-deny` and `cargo-audit` run in CI.

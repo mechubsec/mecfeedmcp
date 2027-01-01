@@ -4,7 +4,7 @@ name: verify release tag signature
 # the push itself -- GitHub has no tag-protection equivalent of a branch
 # ruleset that runs before the ref exists -- but an unsigned release tag is
 # exactly the kind of problem a red check should surface loudly rather than
-# silently ship. See CONTRIBUTING.md's "Cutting a release" section for the
+# silently ship. See CONTRIBUTING.md's "Releases" section for the
 # signing step this enforces.
 on:
   push:

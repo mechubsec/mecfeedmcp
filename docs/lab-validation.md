@@ -2,7 +2,7 @@
 
 The end-to-end run of [#5](https://github.com/mechubsec/mecfeedmcp/issues/5): indicators in MISP, a planned and approved feed change, a published snapshot, both firewalls pulling it, the vendor feed-status tools, and a rollback. Run on 2026-12-31 in a disposable lab. It is not a security review and nothing here is a release.
 
-FortiGate and OPNsense were not run.
+FortiGate and OPNsense were not run. Their formats are untested on devices; [#92](https://github.com/mechubsec/mecfeedmcp/issues/92) tracks them, with OpenCTI, outside 0.1.0.
 
 ## What ran
 

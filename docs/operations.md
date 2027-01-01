@@ -14,7 +14,7 @@ The shared `mecmcp` crates are pinned — to `v0.42.0`.
 | `/usr/local/bin/mecfeed-serve` | read-only TLS feed server |
 | `/etc/mecfeedmcp/feed.json` | operator-authored feed config (no secrets) |
 | `/var/lib/mecfeedmcp/tokens.json` | bearer-token store |
-| `/var/lib/mecfeedmcp/audit-hmac.key` | audit HMAC key (generated on first run) |
+| `/etc/mecfeedmcp/audit-hmac.key` | audit HMAC key (created by the installer; `0600 mecfeedmcp`) |
 | `/var/lib/mecfeedmcp/changeset-state.json` | change-set state |
 | `/var/lib/mecfeedmcp/changeset-state.json.published` | number and digest of the last published version |
 | `/var/lib/mecfeedmcp/snapshot-signing.key` | snapshot signing key (`0600 mecfeedmcp`, never leaves the host) |
@@ -507,9 +507,11 @@ zcat -f /var/lib/mecfeed-serve/audit.jsonl* | jq -rR 'fromjson? | select(.fields
 
 Match the rest of the mecmcp fleet: bearer tokens in
 `/var/lib/mecfeedmcp/tokens.json` mode `0600`, owned by `mecfeedmcp`. The
-binary generates `/var/lib/mecfeedmcp/audit-hmac.key` on first start if it
-is absent. Each plan, approval, waiver, publish, and rollback writes an
-audit event. The approver reads `get_feed_change` before `approve_feed_change`.
+audit HMAC key is `/etc/mecfeedmcp/audit-hmac.key`, created by the installer.
+A container keeps it at `/var/lib/mecfeedmcp/audit-hmac.key`, and the binary
+generates it on first start if it is absent. Each plan, approval, waiver,
+publish, and rollback writes an audit event. The approver reads
+`get_feed_change` before `approve_feed_change`.
 
 `feed.json` holds operator prefix and domain allowlists. It never holds a
 MISP API key. Name the key with `misp.api_key_env` or `misp.api_key_file`
