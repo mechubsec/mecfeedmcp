@@ -323,6 +323,7 @@ The file:
 Rules, all checked at startup:
 
 - `name` matches `[A-Za-z0-9._-]{1,64}` and is unique. It is the Basic username.
+  A name an SRX logs in with needs 3 to 32 letters and digits only.
 - `basic_sha256` and `cert_sha256` are each exactly 64 lowercase hex characters.
   A client needs at least one. A `cert_sha256` is unique across clients.
 - `feeds` is non-empty with no duplicates. Each entry is `<format>/<kind>` from
@@ -343,9 +344,39 @@ The certificate profile must trust the CA that signed serve's TLS certificate.
 Client authentication takes the client's name and password. The option appears
 only for an HTTPS source that has a certificate profile.
 
-SRX Basic (Junos 25.2R1+). Set `user-name` and `password` under the feed
-server, with the URL
-`https://<serve host>:8443/feeds/junos-dynamic-address/<kind>`.
+SRX Basic (Junos 25.2R1+; run on vSRX 26.2R1.7). Junos limits `user-name` to 3
+to 32 and `password` to 6 to 32 characters, letters and digits only. A generated
+password fits; one from an earlier build (43 characters) does not, so generate a
+new one and put its hash in `clients.json`.
+
+1. Define the CA that signed serve's certificate and commit:
+   `set security pki ca-profile MECFEED-CA ca-identity MECFEED-CA`. Decide on
+   revocation checking; for a CA without CRL or OCSP it is
+   `set security pki ca-profile MECFEED-CA revocation-check disable`.
+2. Load the certificate: `request security pki ca-certificate load ca-profile
+   MECFEED-CA filename <file>`. A commit that names a CA profile with no
+   certificate in an SSL profile fails.
+3. Subscribe. Junos needs a `path` on every feed, so the server URL stops before
+   the kind:
+
+   ```
+   set services ssl initiation profile MECFEED-TLS trusted-ca MECFEED-CA
+   set security dynamic-address feed-server MECFEED url https://<serve host>:8443/feeds/junos-dynamic-address
+   set security dynamic-address feed-server MECFEED tls-profile MECFEED-TLS
+   set security dynamic-address feed-server MECFEED validate-certificate-attributes subject-or-subject-alternative-names
+   set security dynamic-address feed-server MECFEED update-interval 300
+   set security dynamic-address feed-server MECFEED feed-name mecfeed-address path address
+   set security dynamic-address feed-server MECFEED feed-name mecfeed-prefix path prefix
+   set security dynamic-address address-name MECFEED-ADDRESS profile feed-name mecfeed-address
+   set security dynamic-address address-name MECFEED-PREFIX profile feed-name mecfeed-prefix
+   ```
+4. Set the login on the device, not through a change-set tool, which keeps the
+   text it stages:
+   `set security dynamic-address feed-server MECFEED user-name <name> password <password>`.
+
+`<serve host>` must match serve's certificate; an IP address in the subject
+alternative names worked. A policy that names `MECFEED-ADDRESS` or
+`MECFEED-PREFIX` is the operator's.
 
 SRX mTLS:
 
