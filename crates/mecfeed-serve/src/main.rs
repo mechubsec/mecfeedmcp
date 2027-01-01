@@ -24,7 +24,6 @@ use axum::{
     routing::any,
 };
 use axum_server::tls_rustls::RustlsConfig;
-use base64::Engine;
 use clap::Parser;
 use clients::{Clients, Denial};
 use ipnet::IpNet;
