@@ -79,6 +79,22 @@ pub fn open_dir(
     Ok((canonical, versions))
 }
 
+/// Require the log stored under `dir` to be `versions`.
+///
+/// The latest digest covers the whole history, so comparing it is enough.
+/// Signatures are not read: `versions` was verified when it was loaded.
+///
+/// # Errors
+///
+/// Returns [`StoreError`] when the stored log does not load or is another one.
+pub fn check_unchanged(dir: &Path, versions: &FeedVersions) -> Result<(), StoreError> {
+    let stored = load_versions(dir, versions.policy().clone())?;
+    if stored.state_fingerprint() != versions.state_fingerprint() {
+        return Err(StoreError::Log);
+    }
+    Ok(())
+}
+
 /// Write version `document.number` and its detached `signature`, re-reading both.
 ///
 /// # Errors

@@ -89,6 +89,12 @@ pub enum GateError {
         /// The record file.
         path: PathBuf,
     },
+    /// The stored snapshots are not the ones this publisher loaded or wrote.
+    #[error(
+        "the stored snapshots changed outside this server; nothing was published. See \
+         \"Stored snapshots changed\" in docs/operations.md"
+    )]
+    StoreChanged,
     /// Feed state could not be locked.
     #[error("feed state is unavailable")]
     State,
@@ -367,7 +373,8 @@ impl FeedPublisher {
     ///
     /// # Errors
     ///
-    /// Returns an error and writes nothing when approval or the digest fails.
+    /// Returns an error and writes nothing when approval or the digest fails, or
+    /// when the stored snapshots are not the ones this publisher holds.
     pub async fn apply(
         &self,
         owner: &str,
@@ -377,7 +384,15 @@ impl FeedPublisher {
         now: i64,
     ) -> Result<PublishedSnapshot, GateError> {
         check_principal(owner)?;
-        let fingerprint = self.lock()?.versions.state_fingerprint();
+        let fingerprint = {
+            let inner = self.lock()?;
+            // Before the coordinator starts: a refusal here leaves the change approved.
+            store::check_unchanged(&inner.snapshot_dir, &inner.versions).map_err(|error| {
+                tracing::error!(reason = %error, "the stored snapshots changed; not publishing");
+                GateError::StoreChanged
+            })?;
+            inner.versions.state_fingerprint()
+        };
         let transaction = FeedTransaction {
             inner: Arc::clone(&self.inner),
             now,
@@ -1847,6 +1862,69 @@ mod tests {
             .permissions()
             .mode();
         assert_eq!(mode & 0o777, 0o600);
+    }
+
+    #[tokio::test]
+    async fn a_publish_is_refused_while_the_stored_set_differs() {
+        type Change = fn(&Fixture);
+        let changes: [(&str, Change); 7] = [
+            ("an older version replaced", replace_version_one),
+            ("a version unreadable", |fix| {
+                fs::write(fix.snapshots.join("versions/2/snapshot.json"), "{").expect("write");
+            }),
+            ("the newest version gone", |fix| {
+                fs::remove_dir_all(fix.snapshots.join("versions/2")).expect("remove");
+            }),
+            ("an earlier complete set", |fix| {
+                fs::remove_dir_all(fix.snapshots.join("versions/2")).expect("remove");
+                fs::write(fix.snapshots.join("current"), "1\n").expect("write");
+            }),
+            ("another version added", |fix| {
+                fs::create_dir(fix.snapshots.join("versions/3")).expect("create");
+            }),
+            ("current gone", |fix| {
+                fs::remove_file(fix.snapshots.join("current")).expect("remove");
+            }),
+            ("everything gone", |fix| {
+                fs::remove_dir_all(&fix.snapshots).expect("remove");
+            }),
+        ];
+        for (name, change) in changes {
+            let fix = fixture();
+            let publisher = open(&fix, true);
+            publish_values(&publisher, &["1.0.0.1", "1.0.0.2"]).await;
+            let good = fix.snapshots.with_file_name("good");
+            copy_dir(&fix.snapshots, &good);
+            let plan = publisher
+                .plan("alice", one("1.0.0.3"), NOW)
+                .await
+                .expect("plan");
+            let attribution = attr();
+            let apply = || {
+                publisher.apply(
+                    "alice",
+                    &attribution,
+                    &plan.change_set_id,
+                    &plan.digest,
+                    NOW,
+                )
+            };
+
+            change(&fix);
+            assert_eq!(apply().await, Err(GateError::StoreChanged), "{name}");
+            assert!(
+                !fix.snapshots.join("versions/3/snapshot.json").exists(),
+                "{name}"
+            );
+            assert!(record(&fix).starts_with("2 "), "{name}");
+
+            // The change is still approved and publishes once the files are back.
+            let _ = fs::remove_dir_all(&fix.snapshots);
+            copy_dir(&good, &fix.snapshots);
+            assert_eq!(apply().await.expect(name).version, 3, "{name}");
+            drop(publisher);
+            assert_eq!(open(&fix, true).history().expect("lock").len(), 3, "{name}");
+        }
     }
 
     #[tokio::test]
