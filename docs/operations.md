@@ -71,6 +71,71 @@ unit as customized. Set
 `snapshot_dir` to `/var/lib/mecfeed-snapshots` in `feed.json`, then follow
 "Upgrading from an earlier build" below: the old snapshots are not accepted.
 
+## Egress filtering
+
+Both units set `IPAddressDeny=` for the IPv4 link-local range (which holds the
+cloud metadata endpoints), the IPv6 link-local range and the IPv6 metadata
+address, and `IPAddressAllow=localhost`. `packaging/lxc/install.sh` ends with one
+line per service saying what is in effect:
+
+| `egress filter:` | Meaning |
+|---|---|
+| `ENFORCED` | systemd can attach its filter here, the service has a deny list, and no allow entry is reported as overriding it. It does not check which addresses the list names. |
+| `NOT ENFORCED` | systemd cannot attach its filter on this host, so neither list does anything. |
+| `NO POLICY` | No `IPAddressDeny=` is in effect for the service. |
+| `ALLOW OVERRIDES DENY` | An `IPAddressAllow=` entry in effect, which wins over a deny entry, is `any`, is link-local or a metadata address, or is larger than one host (loopback aside) while the deny list is not `any`. |
+| `UNKNOWN` | The installer could not measure it. |
+
+The lists are read from systemd, so drop-ins and parent slices count. With
+`MECFEEDMCP_REQUIRE_EGRESS_FILTER=1` anything other than `ENFORCED` fails the
+install.
+
+To deny private networks as well, add a drop-in for `mecfeedmcp` with
+`systemctl edit mecfeedmcp`, with one host entry for each private address it must
+still reach, such as the DNS resolver and MISP:
+
+```ini
+[Service]
+IPAddressDeny=10.0.0.0/8 172.16.0.0/12 192.168.0.0/16 fc00::/7
+IPAddressAllow=192.0.2.53/32
+```
+
+Do not add this to `mecfeed-serve`: the filter applies in both directions, and it
+would cut off firewalls on those networks.
+
+### Enforcing it where systemd cannot
+
+Filter in a layer that does see the packets.
+
+- **nftables inside the guest** can keep the rules per service, by user. Install
+  `nftables`, add this table to `/etc/nftables.conf` and run
+  `systemctl enable --now nftables`. Debian's default file starts with
+  `flush ruleset`, so merge by hand if something else manages rules on the host.
+
+  ```
+  table inet mecfeed_egress {
+      chain output {
+          type filter hook output priority filter; policy accept;
+          ct state established,related accept
+          meta skuid { "mecfeedmcp", "mecfeed-serve" } ip daddr 169.254.0.0/16 counter drop
+          meta skuid { "mecfeedmcp", "mecfeed-serve" } ip6 daddr { fe80::/10, fd00:ec2::254 } counter drop
+      }
+  }
+  ```
+
+  Check it as root. The request must fail, and the first `counter` must then show
+  packets:
+
+  ```console
+  runuser -u mecfeed-serve -- curl -sS --max-time 3 http://169.254.169.254/
+  nft list chain inet mecfeed_egress output
+  ```
+
+- **A hypervisor firewall**, such as the Proxmox VE guest firewall: add outbound
+  drop rules for the same ranges. They apply to the whole guest.
+- **Cloud metadata**: a security group often does not filter the provider's own
+  metadata endpoint. Use the provider's metadata settings or a rule in the guest.
+
 ## Snapshot signing
 
 Each published version gets `versions/<N>/snapshot.sig`. `mecfeed-serve` serves
