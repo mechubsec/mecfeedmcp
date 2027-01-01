@@ -259,6 +259,18 @@ back older snapshots, or none, on purpose:
 A backup needs no such step when it is taken with both services stopped and holds
 the snapshots and `/var/lib/mecfeedmcp` together.
 
+Stored snapshots changed. Before each publish the MCP server checks that the
+stored snapshots are still the ones it loaded or wrote. If they are not,
+`apply_feed_change` fails, nothing is published and the change stays approved.
+The server's log says what it found. To repair it:
+
+1. Put the snapshots back, for example from a backup that holds the last
+   published version.
+2. Apply the change again, or plan it again if it has expired.
+
+To keep other snapshots on purpose, follow "Starting over or restoring a backup"
+above. Reading all versions takes longer as the history grows.
+
 A publish that did not finish. If the MCP server is killed in the middle of a
 publish, one of two things follows:
 
