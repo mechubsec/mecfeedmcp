@@ -407,6 +407,30 @@ fn rollback_republishes_the_previous_snapshot_and_leaves_it_immutable() {
 }
 
 #[test]
+fn a_live_failure_is_numbered_as_in_the_latest_version() {
+    let mut feed = FeedVersions::open(empty_policy());
+    let mut short = entry(IndicatorKind::Ip, "1.0.0.1");
+    short.expires_at = Some(NOW + 10);
+    feed.publish(
+        &proposal(vec![short, entry(IndicatorKind::Ip, "1.1.1.1")]),
+        NOW,
+    )
+    .expect("v1");
+    feed.update_policy(policy(&["1.1.1.0/24"], &[], &[], Limits::default()));
+
+    let mut next = entry(IndicatorKind::Ip, "8.8.8.8");
+    next.first_seen = NOW + 11;
+    next.last_seen = NOW + 11;
+    let err = feed
+        .plan(&proposal(vec![next]), NOW + 11)
+        .expect_err("live row");
+    assert!(
+        matches!(err, VersionError::Admit(AdmitError::Live { index: 1, .. })),
+        "{err:?}"
+    );
+}
+
+#[test]
 fn rollback_refuses_unknown_or_current_targets_and_screens_restored_rows() {
     let mut feed = FeedVersions::open(empty_policy());
     publish_one(&mut feed, IndicatorKind::Ip, "1.1.1.1").expect("v1");

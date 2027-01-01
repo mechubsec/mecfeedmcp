@@ -8,8 +8,8 @@ use std::time::Duration;
 
 use async_trait::async_trait;
 use mecfeedmcp_core::{
-    FeedVersions, IndicatorKind, PlannedSnapshot, Policy, Proposal, ProposedEntry,
-    SnapshotDocument, SnapshotRow,
+    AdmitError, EntryError, FeedVersions, IndicatorKind, PlannedSnapshot, Policy, Proposal,
+    ProposedEntry, SnapshotDocument, SnapshotRow, ValidationError,
 };
 use mecmcp_audit::signing::SigningKey;
 use mecmcp_audit::{ActorType, Attribution};
@@ -37,6 +37,9 @@ pub enum GateError {
     /// The change was not admitted.
     #[error("feed change was not admitted")]
     Admission,
+    /// A plan was refused. The text names the entry and rule, never a value.
+    #[error("feed change was not admitted: {0}")]
+    Refused(String),
     /// No second principal has approved this digest.
     #[error("feed change is not approved")]
     NotApproved,
@@ -879,9 +882,35 @@ fn map_store(error: StoreError) -> GateError {
     }
 }
 
+/// Name the refused entry. Indicator errors echo the value, which must not reach
+/// the response or the audit log, so only their rule is kept.
+fn refused(place: &str, index: usize, reason: &EntryError) -> GateError {
+    let rule = match reason {
+        EntryError::Indicator(error) => match error {
+            ValidationError::Unparseable { .. } => {
+                "indicator cannot be parsed as its kind".to_string()
+            }
+            ValidationError::Reserved(_) => "indicator is in a reserved range".to_string(),
+            ValidationError::Empty => error.to_string(),
+        },
+        other => other.to_string(),
+    };
+    GateError::Refused(format!("{place} {index}: {rule}"))
+}
+
 fn map_version(error: mecfeedmcp_core::VersionError) -> GateError {
     match error {
-        mecfeedmcp_core::VersionError::Admit(_) => GateError::Admission,
+        mecfeedmcp_core::VersionError::Admit(AdmitError::Entry { index, reason }) => {
+            refused("entry", index, &reason)
+        }
+        mecfeedmcp_core::VersionError::Admit(AdmitError::Live { index, reason }) => {
+            refused("live entry", index, &reason)
+        }
+        mecfeedmcp_core::VersionError::Restored { index, reason } => {
+            refused("restored entry", index, &reason)
+        }
+        // The remaining admission errors hold only counts.
+        mecfeedmcp_core::VersionError::Admit(error) => GateError::Refused(error.to_string()),
         mecfeedmcp_core::VersionError::Digest => GateError::Digest,
         mecfeedmcp_core::VersionError::Stale { .. }
         | mecfeedmcp_core::VersionError::NothingToRollBack
@@ -1037,6 +1066,83 @@ mod tests {
                 .await
                 .expect("apply");
         }
+    }
+
+    /// The text goes to the caller and the audit log, so it must not echo input.
+    #[tokio::test]
+    async fn a_refused_plan_names_the_entry_and_rule_but_never_the_value() {
+        let fix = fixture();
+        let publisher = try_open(&fix, keys(&fix)).expect("open");
+        publish_values(&publisher, &["1.1.1.1", "9.9.9.9"]).await;
+
+        for (value, rule) in [
+            ("10.9.8.7", "indicator is in a reserved range"),
+            ("not-an-address", "indicator cannot be parsed as its kind"),
+            ("9.9.9.9", "indicator is already in the feed"),
+        ] {
+            let mut proposal = one("8.8.8.8");
+            proposal.entries.extend(one(value).entries);
+            let refusal = publisher
+                .plan("alice", proposal, NOW)
+                .await
+                .expect_err(value)
+                .to_string();
+            assert_eq!(
+                refusal,
+                format!("feed change was not admitted: entry 1: {rule}")
+            );
+        }
+
+        let empty = publisher
+            .plan(
+                "alice",
+                Proposal {
+                    entries: Vec::new(),
+                },
+                NOW,
+            )
+            .await
+            .expect_err("empty");
+        assert_eq!(
+            empty.to_string(),
+            "feed change was not admitted: change is empty"
+        );
+
+        let expired = publisher
+            .stage_rollback("alice", 1, 2, NOW + WEEK + 1)
+            .await
+            .expect_err("expired target");
+        assert_eq!(
+            expired.to_string(),
+            "feed change was not admitted: restored entry 0: expiry is not acceptable"
+        );
+
+        drop(publisher);
+        let own = Policy::try_new(
+            vec!["9.9.9.0/24".parse().expect("net")],
+            Vec::new(),
+            std::iter::empty::<&str>(),
+            Limits::default(),
+        )
+        .expect("policy");
+        let publisher = FeedPublisher::open(
+            &fix.snapshots,
+            &fix.state,
+            own,
+            "lab",
+            true,
+            Duration::from_secs(900),
+            keys(&fix),
+        )
+        .expect("reopen");
+        let live = publisher
+            .plan("alice", one("8.8.8.8"), NOW)
+            .await
+            .expect_err("live row");
+        assert_eq!(
+            live.to_string(),
+            "feed change was not admitted: live entry 1: indicator overlaps an operator prefix"
+        );
     }
 
     fn sig_path(fix: &Fixture, version: u64) -> std::path::PathBuf {

@@ -327,7 +327,7 @@ pub enum AdmitError {
     /// A row carried forward from the live list no longer passes screening.
     #[error("live entry {index}: {reason}")]
     Live {
-        /// Zero-based index in the live list after expired rows are dropped.
+        /// Zero-based index in the live list as given, expired rows included.
         index: usize,
         /// Why that row failed.
         reason: EntryError,
@@ -357,6 +357,12 @@ pub fn admit(
             count: proposal.entries.len(),
             max: policy.max_entries,
         });
+    }
+    // Screened before expired rows go, so the index matches the latest version.
+    for (index, entry) in live.iter().enumerate() {
+        if entry.expires_at > now {
+            screen(entry, policy, now).map_err(|reason| AdmitError::Live { index, reason })?;
+        }
     }
     let mut next = live.to_vec();
     for (index, entry) in proposal.entries.iter().enumerate() {

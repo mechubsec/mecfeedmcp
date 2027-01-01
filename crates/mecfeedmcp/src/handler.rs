@@ -466,7 +466,7 @@ impl FeedHandler {
     /// Admit a proposal and store its digest. Nothing is published.
     #[tool(
         name = "plan_feed_change",
-        description = "Admit a feed proposal and store its digest. Does not publish a snapshot"
+        description = "Admit a feed proposal and store its digest. Does not publish a snapshot. A refusal names the entry by position, counting from 0, and the rule"
     )]
     async fn plan_feed_change(
         &self,
@@ -634,9 +634,10 @@ impl ServerHandler for FeedHandler {
 #[allow(clippy::result_large_err)]
 fn proposal_from(entries: &[PlanEntryInput]) -> Result<Proposal, CallToolResult> {
     let mut proposed = Vec::with_capacity(entries.len());
-    for entry in entries {
-        let kind = gate::parse_kind(&entry.kind)
-            .ok_or_else(|| error_result("indicator kind is not acceptable"))?;
+    for (index, entry) in entries.iter().enumerate() {
+        let kind = gate::parse_kind(&entry.kind).ok_or_else(|| {
+            error_result(format!("entry {index}: indicator kind is not acceptable"))
+        })?;
         proposed.push(ProposedEntry {
             kind,
             value: entry.value.clone(),
