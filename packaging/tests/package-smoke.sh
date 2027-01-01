@@ -524,46 +524,103 @@ if MECFEEDMCP_INSTALL_ROOT="$stale_journal_unsafe_root" \
 fi
 printf '%s\n' stale-journal-sentinel | cmp -s - "$stale_journal_sentinel_dir/mecmcp.conf"
 [[ $(stat -c %a "$stale_journal_sentinel_dir/mecmcp.conf") == 644 ]] || exit 1
-# The egress report states the policy systemd has in effect, which a drop-in can
-# clear while the unit file still declares it. Fake systemd: the probe passes, and
-# `show -p IPAddressDeny` answers with whatever the case puts in the file.
+# The egress report states, per service, what systemd has in effect: a drop-in can
+# clear the deny list, and an allow entry wins over it. Fake systemd: the probe
+# passes, and `show <unit> -p <property>` answers from $egress_state/<unit>.<property>.
 # A fresh stage root: earlier cases leave the shared one refusing to install.
 stage_root="$work_dir/egress-root"
 egress_fake_bin="$work_dir/egress-fake-bin"
-egress_deny="$work_dir/egress-deny"
-mkdir -p "$egress_fake_bin"
+egress_state="$work_dir/egress-state"
+mkdir -p "$egress_fake_bin" "$egress_state"
 printf '%s\n' '#!/usr/bin/env bash' 'exit 0' >"$egress_fake_bin/systemd-run"
 cat >"$egress_fake_bin/systemctl" <<'EOF'
 #!/usr/bin/env bash
 case "$*" in
     *IPEgressBytes*) printf '0\n' ;;
-    'show mecfeedmcp.service -p IPAddressDeny --value') cat -- "$MECFEEDMCP_FAKE_DENY" ;;
+    'show -p '*' --value -- '*) cat -- "$MECFEEDMCP_FAKE_STATE/$6.$3" ;;
 esac
 EOF
 chmod 0755 "$egress_fake_bin/systemd-run" "$egress_fake_bin/systemctl"
+egress_set() {
+    printf '%s\n' "$3" >"$egress_state/$1.$2"
+}
+egress_reset() {
+    local unit
+    for unit in mecfeedmcp.service mecfeed-serve.service; do
+        egress_set "$unit" IPAddressDeny '169.254.0.0/16 fe80::/10 fd00:ec2::254/128'
+        egress_set "$unit" IPAddressAllow '127.0.0.0/8 ::1/128'
+        egress_set "$unit" Slice system.slice
+    done
+    for unit in system.slice -.slice; do
+        egress_set "$unit" IPAddressDeny ''
+        egress_set "$unit" IPAddressAllow ''
+    done
+    egress_set system.slice Slice -.slice
+    egress_set -.slice Slice ''
+}
 egress_install() {
     PATH="$egress_fake_bin:$PATH" \
-    MECFEEDMCP_FAKE_DENY="$egress_deny" \
+    MECFEEDMCP_FAKE_STATE="$egress_state" \
     MECFEEDMCP_INSTALL_TEST_EGRESS=1 \
     MECFEEDMCP_REQUIRE_EGRESS_FILTER="$1" \
         stage_install >"$work_dir/egress.out" 2>"$work_dir/egress.err"
 }
-printf '%s\n' '169.254.0.0/16 fe80::/10' >"$egress_deny"
-egress_install 1
-grep -Fqx 'egress filter: ENFORCED' "$work_dir/egress.out"
-printf '\n' >"$egress_deny"
+# expect_egress <mecfeedmcp status> <mecfeed-serve status>: the report in both
+# modes; strict mode passes only when both are ENFORCED.
+expect_egress() {
+    local strict_ok=1 unit status
+    egress_install 0
+    for unit in mecfeedmcp.service mecfeed-serve.service; do
+        status=$1
+        shift
+        if ! cat "$work_dir/egress.out" "$work_dir/egress.err" | grep -Fqx "egress filter: $status ($unit)"; then
+            printf '%s\n' "egress report lacks '$status ($unit)':" >&2
+            cat "$work_dir/egress.out" "$work_dir/egress.err" >&2
+            exit 1
+        fi
+        [[ "$status" == ENFORCED ]] || strict_ok=0
+    done
+    if egress_install 1; then
+        (( strict_ok )) || { printf '%s\n' 'strict mode accepted a unit that is not ENFORCED' >&2; exit 1; }
+    else
+        (( ! strict_ok )) || { printf '%s\n' 'strict mode refused enforced units' >&2; exit 1; }
+    fi
+}
+egress_reset
+expect_egress ENFORCED ENFORCED
+egress_set mecfeedmcp.service IPAddressDeny ''
+expect_egress 'NO POLICY' ENFORCED
+egress_reset
+egress_set mecfeed-serve.service IPAddressDeny ''
+expect_egress ENFORCED 'NO POLICY'
+# An allow entry that reopens what is denied: everything, a whole denied range,
+# a metadata or link-local host, or on a parent slice.
+for egress_allow in '0.0.0.0/0 ::/0' '::/0' '169.254.0.0/16' '169.254.169.254/32' 'fe80::1/128' 'fd00:ec2::254/128' '10.0.0.0/8'; do
+    egress_reset
+    egress_set mecfeed-serve.service IPAddressAllow "127.0.0.0/8 ::1/128 $egress_allow"
+    expect_egress ENFORCED 'ALLOW OVERRIDES DENY'
+done
+egress_reset
+egress_set system.slice IPAddressAllow '0.0.0.0/0'
+expect_egress 'ALLOW OVERRIDES DENY' 'ALLOW OVERRIDES DENY'
+# A single-host exception, and subnets under deny-everything, are intended use.
+egress_reset
+egress_set mecfeedmcp.service IPAddressAllow '127.0.0.0/8 ::1/128 192.0.2.53/32 2001:db8::53/128'
+egress_set mecfeed-serve.service IPAddressDeny '0.0.0.0/0 ::/0'
+egress_set mecfeed-serve.service IPAddressAllow '127.0.0.0/8 ::1/128 192.0.2.0/24 2001:db8::/64'
+expect_egress ENFORCED ENFORCED
+egress_reset
+egress_set system.slice IPAddressDeny '169.254.0.0/16'
+egress_set mecfeedmcp.service IPAddressDeny ''
+expect_egress ENFORCED ENFORCED
+# A list that cannot be read is not a pass.
+egress_reset
+rm -- "$egress_state/mecfeed-serve.service.IPAddressAllow"
 egress_install 0
-grep -Fqx 'egress filter: NO POLICY' "$work_dir/egress.err"
-if grep -Fq 'egress filter: ENFORCED' "$work_dir/egress.out"; then
-    printf '%s\n' 'installer reported ENFORCED with no deny list in effect' >&2
-    exit 1
-fi
+grep -Fqx 'egress filter: ENFORCED (mecfeedmcp.service)' "$work_dir/egress.out"
+grep -Fqx 'egress filter: UNKNOWN (mecfeed-serve.service)' "$work_dir/egress.err"
 if egress_install 1; then
-    printf '%s\n' 'installer accepted a cleared deny list in strict mode' >&2
+    printf '%s\n' 'strict mode accepted an unreadable allow list' >&2
     exit 1
 fi
-# A deny list that cannot be read is not a pass.
-rm -- "$egress_deny"
-egress_install 0
-grep -Fqx 'egress filter: UNKNOWN (systemctl could not read the unit)' "$work_dir/egress.err"
 printf '%s\n' 'package smoke passed'

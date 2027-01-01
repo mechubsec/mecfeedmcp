@@ -521,6 +521,60 @@ egress_probe_unknown() {
     return 0
 }
 
+# An allow entry wins over any deny entry, so some of them undo the policy:
+# everything, a metadata or link-local address, or more than one host unless
+# everything is denied (the allow-list setup). Loopback is what the units ship.
+# shortcut: no CIDR arithmetic, so a subnet allow is flagged even when it
+# overlaps nothing denied.
+allow_overrides_deny() {
+    local deny=" $1 " entry
+    for entry in $2; do
+        case $entry in
+            127.* | ::1/128) ;;
+            */0 | 169.254.* | fe[89ab]?:* | fd00:ec2::254/*) return 0 ;;
+            *:*) [[ $entry == */128 || $deny == *' ::/0 '* ]] || return 0 ;;
+            *) [[ $entry == */32 || $deny == *' 0.0.0.0/0 '* ]] || return 0 ;;
+        esac
+    done
+    return 1
+}
+
+# Reports what is in effect for one service and returns 1 unless it is ENFORCED.
+# Asks systemd, not the unit file: a drop-in (<unit>.d, set-property, /run,
+# service.d) can add to a list or clear it. systemd combines the unit's lists
+# with those of every parent slice, so this does too.
+report_unit_egress() {
+    local service=$1 unit=$1 deny='' allow=''
+    while [[ -n "$unit" ]]; do
+        if ! {
+            deny+=" $(systemctl show -p IPAddressDeny --value -- "$unit" 2>/dev/null)" \
+                && allow+=" $(systemctl show -p IPAddressAllow --value -- "$unit" 2>/dev/null)" \
+                && unit=$(systemctl show -p Slice --value -- "$unit" 2>/dev/null)
+        }; then
+            printf '%s\n' "egress filter: UNKNOWN ($service)" \
+                '  systemctl could not read the unit or its slices' >&2
+            return 1
+        fi
+    done
+    if [[ -z "${deny// /}" ]]; then
+        printf '%s\n' \
+            "egress filter: NO POLICY ($service)" \
+            '  This host can enforce systemd IP filtering, but no IPAddressDeny is in effect.' \
+            "  Check \"systemctl cat $service\": remove a drop-in that clears it, or for a" \
+            '  customized unit add the directives or re-install with MECFEEDMCP_FORCE_UNIT=1.' >&2
+        return 1
+    fi
+    if allow_overrides_deny "$deny" "$allow"; then
+        printf '%s\n' \
+            "egress filter: ALLOW OVERRIDES DENY ($service)" \
+            "  IPAddressAllow in effect:$allow" \
+            "  Check \"systemctl cat\" for $service and its slices. docs/operations.md," \
+            '  "Egress filtering", says which allow entries are reported.' >&2
+        return 1
+    fi
+    printf '%s\n' "egress filter: ENFORCED ($service)"
+}
+
 report_egress_enforcement() {
     local require=${MECFEEDMCP_REQUIRE_EGRESS_FILTER:-0}
     local probe_unit="mecfeedmcp-egress-probe-$$"
@@ -554,38 +608,23 @@ report_egress_enforcement() {
         printf '%s\n' \
             'egress filter: NOT ENFORCED' \
             '  systemd cannot attach its cgroup BPF program here, so the IPAddressAllow/' \
-            '  IPAddressDeny lines in mecfeedmcp.service have no effect. This is normal in' \
-            '  an unprivileged LXC. The unit still applies every other sandbox directive.' \
-            '  Move the control outward to whatever layer sees this workload'"'"'s packets --' \
-            '  guest firewall, host nftables, NetworkPolicy, or cloud security group -- and' \
-            '  deny 169.254.0.0/16 plus the local subnet except your resolver, allow 443 out.' \
-            '  docs/operations.md, "Enforcing it where systemd cannot", has the per-runtime' \
-            '  mechanism and a verification command.' >&2
+            '  IPAddressDeny lines of mecfeedmcp.service and mecfeed-serve.service have no' \
+            '  effect. This is normal in an unprivileged LXC. The units still apply their' \
+            '  other sandbox directives. Filter in another layer: docs/operations.md,' \
+            '  "Enforcing it where systemd cannot", has the mechanisms and a check.' >&2
         [[ "$require" == 1 ]] \
             && die 'MECFEEDMCP_REQUIRE_EGRESS_FILTER=1 and systemd IP filtering is not enforced here'
         return 0
     fi
 
-    # (1) holds. Now (2). Ask systemd, not the unit file: a drop-in (<unit>.d,
-    # set-property, /run, service.d) can add to the list or clear it.
-    local deny
-    if ! deny=$(systemctl show mecfeedmcp.service -p IPAddressDeny --value 2>/dev/null); then
-        egress_probe_unknown "$require" 'systemctl could not read the unit'
-        return $?
+    # (1) holds. Now (2), for each service.
+    local service failed=0
+    for service in mecfeedmcp.service mecfeed-serve.service; do
+        report_unit_egress "$service" || failed=1
+    done
+    if (( failed )) && [[ "$require" == 1 ]]; then
+        die 'MECFEEDMCP_REQUIRE_EGRESS_FILTER=1 and not every service has its egress policy in effect'
     fi
-    if [[ -z "$deny" ]]; then
-        printf '%s\n' \
-            'egress filter: NO POLICY' \
-            '  This host can enforce systemd IP filtering, but mecfeedmcp.service has no' \
-            '  IPAddressDeny in effect. Check "systemctl cat mecfeedmcp.service": remove a' \
-            '  drop-in that clears it, or for a customized unit add the directives or' \
-            '  re-install with MECFEEDMCP_FORCE_UNIT=1.' >&2
-        [[ "$require" == 1 ]] \
-            && die 'MECFEEDMCP_REQUIRE_EGRESS_FILTER=1 and the installed unit has no egress policy in effect'
-        return 0
-    fi
-
-    printf '%s\n' 'egress filter: ENFORCED'
     return 0
 }
 
