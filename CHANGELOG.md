@@ -40,5 +40,6 @@
 - `mecfeed-serve` retries a snapshot set that does not verify every 5 seconds at most, writes at most 256 refusal lines a minute (and 256 for hosts outside `--allow-cidr`), escapes and shortens error text in its log, and sends the real `Content-Length` on HEAD.
 - A refused `plan_feed_change` or `rollback_feed` names the entry and the rule, for example `feed change was not admitted: entry 1: indicator is in a reserved range`. Positions count from 0. The text never repeats the indicator.
 - Docs: a threat model for `mecfeed-serve` (`docs/threat-model.md`).
+- Docs: every threat-model risk except R7 is accepted for 0.1.0. The FortiGate and OPNsense formats are marked untested on devices (mechubsec/mecfeedmcp#92), and the LXC path of the audit HMAC key is corrected.
 - Docs: README `Install with your agent` prompt and `guides/agent-install.md`. The guide stops while the project has no usable release.
 - Docs: the end-to-end lab validation with MISP, PAN-OS and vSRX (`docs/lab-validation.md`).

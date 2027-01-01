@@ -185,7 +185,8 @@ Ask once, with a recommended default for each:
    their own prefixes and partner or CDN ranges so the validators can reject
    them.
 4. **Which firewalls will pull the feeds**, in which format (`panos-edl`,
-   `junos-dynamic-address`, `fortigate-threat-feed`, `opnsense-url-table`) and
+   `junos-dynamic-address`, `fortigate-threat-feed`, `opnsense-url-table`; the
+   last two are untested on devices, so say so) and
    kind (`address`, `prefix`, `domain`; Junos has no `domain`), and how each
    authenticates (HTTP Basic or mTLS). **Where firewalls will pull from, and
    whether that endpoint is internet-reachable.** Recommend an internal

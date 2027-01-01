@@ -117,8 +117,9 @@ the `mecfeed-serve` container: it could read the signing key.
 
 ## Remaining risks
 
-No weakness in the code is known that is not listed here. R3 to R5 and R13 are
-accepted for 0.1.0. Each of the others needs a decision to accept it.
+No weakness in the code is known that is not listed here. The owner has accepted
+every risk below for 0.1.0 except R7, which will be decided after the firewall
+behaviour tests under [Not yet known](#not-yet-known).
 
 - **R1. Whoever controls the server controls the feeds (H).** Firewalls check
   the TLS certificate, not the snapshot signature. An attacker with the TLS key or
