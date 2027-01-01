@@ -28,8 +28,9 @@ skip_reload=${MECFEEDMCP_INSTALL_SKIP_SYSTEMD_RELOAD:-0}
 skip_runtime_deps=${MECFEEDMCP_INSTALL_SKIP_RUNTIME_DEPS:-0}
 force_unit=${MECFEEDMCP_FORCE_UNIT:-0}
 test_live=${MECFEEDMCP_INSTALL_TEST_LIVE:-0}
+test_egress=${MECFEEDMCP_INSTALL_TEST_EGRESS:-0}
 
-for flag in "$skip_user" "$skip_reload" "$skip_runtime_deps" "$force_unit" "$test_live"; do
+for flag in "$skip_user" "$skip_reload" "$skip_runtime_deps" "$force_unit" "$test_live" "$test_egress"; do
     [[ "$flag" == 0 || "$flag" == 1 ]] || die 'installer flags must be 0 or 1'
 done
 if [[ -n "$install_root" ]]; then
@@ -43,6 +44,10 @@ if [[ "$test_live" == 1 ]]; then
     [[ "$skip_user" == 1 ]] || die 'MECFEEDMCP_INSTALL_TEST_LIVE requires MECFEEDMCP_INSTALL_SKIP_USER=1'
     [[ "$skip_runtime_deps" == 1 ]] || die 'MECFEEDMCP_INSTALL_TEST_LIVE requires MECFEEDMCP_INSTALL_SKIP_RUNTIME_DEPS=1'
     [[ "$skip_reload" == 1 ]] || die 'MECFEEDMCP_INSTALL_TEST_LIVE requires MECFEEDMCP_INSTALL_SKIP_SYSTEMD_RELOAD=1'
+fi
+
+if [[ "$test_egress" == 1 ]]; then
+    [[ -n "$install_root" ]] || die 'MECFEEDMCP_INSTALL_TEST_EGRESS requires a stage root'
 fi
 
 package_dir=$(CDPATH='' cd -- "$(dirname -- "$0")/../.." && pwd -P)
@@ -528,7 +533,7 @@ report_egress_enforcement() {
     # Two independent conditions have to hold, and conflating them is how the
     # previous version overstated its result:
     #   1. the host can attach the cgroup BPF program at all, and
-    #   2. the *installed* unit actually declares an egress policy.
+    #   2. systemd has an egress policy in effect for the *installed* unit.
     # A transient probe only establishes (1). If the installer preserved a
     # customized unit with no IPAddressDeny, (1) alone would still have printed
     # ENFORCED and satisfied the strict flag over a service filtering nothing.
@@ -561,16 +566,22 @@ report_egress_enforcement() {
         return 0
     fi
 
-    # (1) holds. Now (2): does the unit that was actually installed carry a
-    # policy for the kernel to enforce?
-    if ! grep -Eq '^[[:space:]]*IPAddressDeny[[:space:]]*=[[:space:]]*[^[:space:]]' "$unit_path"; then
+    # (1) holds. Now (2). Ask systemd, not the unit file: a drop-in (<unit>.d,
+    # set-property, /run, service.d) can add to the list or clear it.
+    local deny
+    if ! deny=$(systemctl show mecfeedmcp.service -p IPAddressDeny --value 2>/dev/null); then
+        egress_probe_unknown "$require" 'systemctl could not read the unit'
+        return $?
+    fi
+    if [[ -z "$deny" ]]; then
         printf '%s\n' \
             'egress filter: NO POLICY' \
-            "  This host can enforce systemd IP filtering, but $unit_path declares no" \
-            '  IPAddressDeny. A preserved customized unit overrides the packaged policy;' \
-            '  re-install with MECFEEDMCP_FORCE_UNIT=1 or add the directives by hand.' >&2
+            '  This host can enforce systemd IP filtering, but mecfeedmcp.service has no' \
+            '  IPAddressDeny in effect. Check "systemctl cat mecfeedmcp.service": remove a' \
+            '  drop-in that clears it, or for a customized unit add the directives or' \
+            '  re-install with MECFEEDMCP_FORCE_UNIT=1.' >&2
         [[ "$require" == 1 ]] \
-            && die 'MECFEEDMCP_REQUIRE_EGRESS_FILTER=1 and the installed unit declares no egress policy'
+            && die 'MECFEEDMCP_REQUIRE_EGRESS_FILTER=1 and the installed unit has no egress policy in effect'
         return 0
     fi
 
@@ -581,7 +592,9 @@ report_egress_enforcement() {
 # Not in staged live-test mode: that seam exists to exercise the installer
 # against a stage root without touching the host, and systemd-run would create
 # a transient unit on the real PID 1 regardless of MECFEEDMCP_INSTALL_ROOT.
-if (( live_install )) && [[ "$test_live" != 1 ]]; then
+# MECFEEDMCP_INSTALL_TEST_EGRESS runs the report in a staged install, for tests
+# that put their own systemd-run and systemctl first on PATH.
+if { (( live_install )) && [[ "$test_live" != 1 ]]; } || [[ "$test_egress" == 1 ]]; then
     report_egress_enforcement
 fi
 

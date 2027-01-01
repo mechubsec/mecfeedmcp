@@ -524,4 +524,46 @@ if MECFEEDMCP_INSTALL_ROOT="$stale_journal_unsafe_root" \
 fi
 printf '%s\n' stale-journal-sentinel | cmp -s - "$stale_journal_sentinel_dir/mecmcp.conf"
 [[ $(stat -c %a "$stale_journal_sentinel_dir/mecmcp.conf") == 644 ]] || exit 1
+# The egress report states the policy systemd has in effect, which a drop-in can
+# clear while the unit file still declares it. Fake systemd: the probe passes, and
+# `show -p IPAddressDeny` answers with whatever the case puts in the file.
+# A fresh stage root: earlier cases leave the shared one refusing to install.
+stage_root="$work_dir/egress-root"
+egress_fake_bin="$work_dir/egress-fake-bin"
+egress_deny="$work_dir/egress-deny"
+mkdir -p "$egress_fake_bin"
+printf '%s\n' '#!/usr/bin/env bash' 'exit 0' >"$egress_fake_bin/systemd-run"
+cat >"$egress_fake_bin/systemctl" <<'EOF'
+#!/usr/bin/env bash
+case "$*" in
+    *IPEgressBytes*) printf '0\n' ;;
+    'show mecfeedmcp.service -p IPAddressDeny --value') cat -- "$MECFEEDMCP_FAKE_DENY" ;;
+esac
+EOF
+chmod 0755 "$egress_fake_bin/systemd-run" "$egress_fake_bin/systemctl"
+egress_install() {
+    PATH="$egress_fake_bin:$PATH" \
+    MECFEEDMCP_FAKE_DENY="$egress_deny" \
+    MECFEEDMCP_INSTALL_TEST_EGRESS=1 \
+    MECFEEDMCP_REQUIRE_EGRESS_FILTER="$1" \
+        stage_install >"$work_dir/egress.out" 2>"$work_dir/egress.err"
+}
+printf '%s\n' '169.254.0.0/16 fe80::/10' >"$egress_deny"
+egress_install 1
+grep -Fqx 'egress filter: ENFORCED' "$work_dir/egress.out"
+printf '\n' >"$egress_deny"
+egress_install 0
+grep -Fqx 'egress filter: NO POLICY' "$work_dir/egress.err"
+if grep -Fq 'egress filter: ENFORCED' "$work_dir/egress.out"; then
+    printf '%s\n' 'installer reported ENFORCED with no deny list in effect' >&2
+    exit 1
+fi
+if egress_install 1; then
+    printf '%s\n' 'installer accepted a cleared deny list in strict mode' >&2
+    exit 1
+fi
+# A deny list that cannot be read is not a pass.
+rm -- "$egress_deny"
+egress_install 0
+grep -Fqx 'egress filter: UNKNOWN (systemctl could not read the unit)' "$work_dir/egress.err"
 printf '%s\n' 'package smoke passed'
